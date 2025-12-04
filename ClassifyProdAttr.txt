@@ -1,0 +1,163 @@
+import { createClientFromRequest } from 'npm:@base44/sdk@0.8.4';
+
+Deno.serve(async (req) => {
+  try {
+    const base44 = createClientFromRequest(req);
+
+    const user = await base44.auth.me();
+    if (!user) {
+      return Response.json({ error: "Unauthorized" }, { status: 401 });
+    }
+
+    const body = await req.json();
+    const { materialsString, rawDetailsText } = body;
+
+    if (!rawDetailsText) {
+      return Response.json(
+        { error: "Missing required parameter: rawDetailsText" },
+        { status: 400 }
+      );
+    }
+
+    // Fetch the databases
+    const [materialDatabase, constructionDatabase] = await Promise.all([
+      base44.asServiceRole.entities.MaterialDatabase.list(),
+      base44.asServiceRole.entities.ConstructionDatabase.list()
+    ]);
+
+    // Simplify databases for the prompt
+    const materialDbSimplified = materialDatabase.map(m => ({
+      material_id: m.material_id,
+      name: m.name,
+      category: m.category,
+      fiber_type: m.fiber_type
+    }));
+
+    const constructionDbSimplified = constructionDatabase.map(c => ({
+      key: c.key,
+      label: c.label,
+      category: c.category,
+      match_patterns: c.match_patterns,
+      tier: c.tier
+    }));
+
+    const classificationSchema = {
+      type: "object",
+      properties: {
+        fabric_details: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              phrase: { type: "string", description: "The original phrase from the product text" },
+              classification_reason: { type: "string", description: "Why this is a fabric detail" },
+              material_match: { type: "string", description: "Which material from the database it relates to, if any" }
+            }
+          },
+          description: "Details about fiber content or fabric behavior"
+        },
+        construction_details: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              phrase: { type: "string", description: "The original phrase from the product text" },
+              classification_reason: { type: "string", description: "Why this is a construction detail" },
+              database_match: { type: "string", description: "Which construction database entry it matches, if any" },
+              category: { type: "string", description: "Construction category (lining, seams, hardware, pockets, closures, structure, etc.)" }
+            }
+          },
+          description: "Details about how the garment is built"
+        },
+        design_details: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              phrase: { type: "string", description: "The original phrase from the product text" },
+              classification_reason: { type: "string", description: "Why this is a design/aesthetic detail" }
+            }
+          },
+          description: "Purely aesthetic elements that don't affect construction quality"
+        },
+        ignored: {
+          type: "array",
+          items: { type: "string" },
+          description: "Phrases that are not relevant (marketing fluff, care instructions, etc.)"
+        }
+      },
+      required: ["fabric_details", "construction_details", "design_details", "ignored"]
+    };
+
+    const prompt = `You are a fashion product attribute classifier. Your job is to classify product text into categories.
+
+    INPUTS:
+    - MATERIALS STRING: ${materialsString || "Not specified"}
+    - RAW PRODUCT TEXT: ${rawDetailsText}
+    - CONSTRUCTION DATABASE PATTERNS: ${JSON.stringify(constructionDbSimplified.map(c => ({ key: c.key, patterns: c.match_patterns })), null, 2)}
+
+    CLASSIFICATION RULES:
+
+    1) CONSTRUCTION DETAILS - ONLY classify as construction if it matches one of these categories:
+    - CLOSURES: button closure, button front, front buttons, zip fly, zipper, hook-and-bar, snap closure, back zip, side zip, hidden placket, double-breasted, single-breasted
+    - CUFFS: button cuffs, buttoned cuffs, three-button cuffs, working cuffs, functional cuffs
+    - LINING: lined, fully lined, partially lined, unlined
+    - SEAMS: french seams, flat-felled seams, topstitching
+    - POCKETS: welt pockets, flap pockets, slant pockets, patch pockets, interior pockets
+    - STRUCTURE: shoulder pads, padded shoulders, interfacing, boning, structured
+    - TAILORING: pleated, darts, darted, princess seams
+    - HEMS: cuffed hem, split hem, vented hem
+
+    IMPORTANT: If the phrase matches ANY pattern in the CONSTRUCTION DATABASE, it IS a construction detail.
+
+    2) FABRIC DETAILS - Material composition or fabric behavior:
+    - Fiber percentages: "95% polyester, 5% spandex"
+    - Fabric types: "stretch denim", "ribbed knit", "woven cotton"
+    - Fabric properties: "sheer", "lightweight", "heavyweight"
+
+    3) DESIGN DETAILS - Purely aesthetic elements that do NOT affect construction:
+    - Necklines as STYLE (not construction): V-neck, scoop neck, sweetheart neckline
+    - Strap styles: spaghetti straps, halter, strapless
+    - Patterns: polka dot, floral, plaid, striped
+    - Decorative: embroidery, sequins, lace trim, ruffle (when purely decorative)
+    - Colors and prints
+
+    4) IGNORE - Care instructions, marketing text, item numbers:
+    - "Machine wash", "Dry clean", "Imported"
+    - "Item #12345"
+    - "Perfect for any occasion"
+
+    CRITICAL RULES:
+    - "Crewneck" alone is DESIGN (neckline style), but "ribbed crewneck" includes fabric info
+    - "Button front" or "front button closure" = CONSTRUCTION (it's how the garment closes)
+    - "Three-button cuffs" = CONSTRUCTION (cuff construction detail)
+    - "V-neck" or "Spaghetti straps" = DESIGN (aesthetic silhouette choice)
+    - If unsure, check if it describes HOW the garment is ASSEMBLED vs how it LOOKS
+
+    OUTPUT: Classify each phrase from the raw text.`;
+
+    const result = await base44.integrations.Core.InvokeLLM({
+      prompt,
+      add_context_from_internet: false,
+      response_json_schema: classificationSchema
+    });
+
+    return Response.json({
+      success: true,
+      classification: result,
+      summary: {
+        fabric_count: result.fabric_details?.length || 0,
+        construction_count: result.construction_details?.length || 0,
+        design_count: result.design_details?.length || 0,
+        ignored_count: result.ignored?.length || 0
+      }
+    });
+
+  } catch (error) {
+    console.error("Error classifying product attributes:", error);
+    return Response.json(
+      { error: "Classification failed", details: error?.message },
+      { status: 500 }
+    );
+  }
+});

@@ -1,0 +1,584 @@
+import React, { useState, useMemo } from "react";
+import { base44 } from "@/api/base44Client";
+import { useQuery } from "@tanstack/react-query";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Badge } from "@/components/ui/badge";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Progress } from "@/components/ui/progress";
+import { Loader2, Sparkles, Clock, Hammer, Heart, TrendingUp, DollarSign } from "lucide-react";
+
+// Category-based year mapping for longevity
+const LONGEVITY_YEARS_BY_CATEGORY = {
+  outerwear: [
+    { min: 90, max: 100, low: 10, high: 15 },
+    { min: 75, max: 89, low: 7, high: 10 },
+    { min: 60, max: 74, low: 4, high: 6 },
+    { min: 40, max: 59, low: 2, high: 3 },
+    { min: 0, max: 39, low: 0.5, high: 2 },
+  ],
+  tops: [
+    { min: 90, max: 100, low: 5, high: 7 },
+    { min: 75, max: 89, low: 3, high: 5 },
+    { min: 60, max: 74, low: 2, high: 3 },
+    { min: 40, max: 59, low: 1, high: 2 },
+    { min: 0, max: 39, low: 0.5, high: 1 },
+  ],
+  bottoms: [
+    { min: 90, max: 100, low: 6, high: 8 },
+    { min: 75, max: 89, low: 4, high: 6 },
+    { min: 60, max: 74, low: 2, high: 4 },
+    { min: 40, max: 59, low: 1, high: 2 },
+    { min: 0, max: 39, low: 0.5, high: 1 },
+  ],
+  dresses: [
+    { min: 90, max: 100, low: 5, high: 8 },
+    { min: 75, max: 89, low: 3, high: 5 },
+    { min: 60, max: 74, low: 2, high: 3 },
+    { min: 40, max: 59, low: 1, high: 2 },
+    { min: 0, max: 39, low: 0.5, high: 1 },
+  ],
+  default: [
+    { min: 90, max: 100, low: 7, high: 10 },
+    { min: 75, max: 89, low: 4, high: 6 },
+    { min: 60, max: 74, low: 2, high: 4 },
+    { min: 40, max: 59, low: 1, high: 2 },
+    { min: 0, max: 39, low: 0.5, high: 1 },
+  ],
+};
+
+export default function CriticNotesAdmin() {
+  const [selectedInventoryId, setSelectedInventoryId] = useState("");
+  const [criticNotes, setCriticNotes] = useState(null);
+  const [isLoading, setIsLoading] = useState(false);
+
+  const { data: testInventory } = useQuery({
+    queryKey: ['testInventory'],
+    queryFn: () => base44.entities.TestInventory.list(),
+    initialData: [],
+  });
+
+  const { data: qualityScores } = useQuery({
+    queryKey: ['qualityScores'],
+    queryFn: () => base44.entities.QualityScoreEngine.list(),
+    initialData: [],
+  });
+
+  const { data: constructionDatabase } = useQuery({
+    queryKey: ['constructionDatabase'],
+    queryFn: () => base44.entities.ConstructionDatabase.list(),
+    initialData: [],
+  });
+
+  const sortedInventory = useMemo(() => {
+    return testInventory
+      .filter(item => item.item_link)
+      .sort((a, b) => {
+        const nameA = `${a.brand || ''} ${a.item_description || ''}`.toLowerCase();
+        const nameB = `${b.brand || ''} ${b.item_description || ''}`.toLowerCase();
+        return nameA.localeCompare(nameB);
+      });
+  }, [testInventory]);
+
+  const getCategoryKey = (category) => {
+    if (!category) return 'default';
+    const cat = category.toLowerCase();
+    if (cat.includes('coat') || cat.includes('jacket') || cat.includes('outerwear') || cat.includes('blazer')) return 'outerwear';
+    if (cat.includes('top') || cat.includes('shirt') || cat.includes('blouse') || cat.includes('sweater') || cat.includes('knit')) return 'tops';
+    if (cat.includes('pant') || cat.includes('bottom') || cat.includes('trouser') || cat.includes('jean') || cat.includes('skirt')) return 'bottoms';
+    if (cat.includes('dress')) return 'dresses';
+    return 'default';
+  };
+
+  const getProjectedYears = (longevityScore, category) => {
+    const categoryKey = getCategoryKey(category);
+    const ranges = LONGEVITY_YEARS_BY_CATEGORY[categoryKey] || LONGEVITY_YEARS_BY_CATEGORY.default;
+    
+    for (const range of ranges) {
+      if (longevityScore >= range.min && longevityScore <= range.max) {
+        return { low: range.low, high: range.high };
+      }
+    }
+    return { low: 1, high: 2 };
+  };
+
+  const getConstructionConfidenceLabel = (score) => {
+    if (score >= 80) return "TAILOR-LEVEL CRAFT";
+    if (score >= 60) return "CONFIDENT CRAFT";
+    return "SERVICEABLE BUILD";
+  };
+
+  const getLuxuryLabel = (score) => {
+    if (score >= 85) return "BUILT TO LAST";
+    if (score >= 70) return "FEEL-GOOD OBJECT";
+    if (score >= 50) return "NOT ONE-AND-DONE";
+    return "HANDLE WITH CARE";
+  };
+
+  const getKeepForecast = (score) => {
+    if (score >= 80) return "STAPLE";
+    if (score >= 65) return "SIGNATURE";
+    if (score >= 45) return "FAST FASHION";
+    return "LANDFILL RISK";
+  };
+
+  const calculateCriticNotes = (qualityData, inventoryItem) => {
+    // 1. Longevity Score
+    const longevity_score = qualityData.material_durability_score || 50;
+    const category = qualityData.product_category || inventoryItem?.item_description || "";
+    const projectedYears = getProjectedYears(longevity_score, category);
+
+    // 2. Construction Score using ConstructionDatabase lookup
+    const constructionDetails = qualityData.construction_details || [];
+    const materials = (qualityData.materials || "").toLowerCase();
+    let constructionPoints = 50; // Base score
+    const constructionMatches = [];
+
+    // Match each construction detail against the database - ONLY count if it's in the database
+    constructionDetails.forEach(detail => {
+      const detailLower = detail.toLowerCase();
+      
+      // Only process if it matches something in the construction database
+      constructionDatabase.forEach(dbEntry => {
+        const patterns = dbEntry.match_patterns || [];
+        const matched = patterns.some(pattern => detailLower.includes(pattern.toLowerCase()));
+        
+        if (matched && !constructionMatches.find(m => m.key === dbEntry.key)) {
+          // Check if category applies (if applies_to is specified)
+          const categoryKey = getCategoryKey(category);
+          const appliesToMatch = !dbEntry.applies_to || dbEntry.applies_to.length === 0 || 
+            dbEntry.applies_to.some(a => categoryKey.includes(a.toLowerCase()) || a.toLowerCase().includes(categoryKey));
+          
+          if (appliesToMatch) {
+            constructionPoints += dbEntry.points;
+            constructionMatches.push({
+              key: dbEntry.key,
+              label: dbEntry.label,
+              points: dbEntry.points,
+              tier: dbEntry.tier,
+              rationale: dbEntry.rationale
+            });
+          }
+        }
+      });
+    });
+    
+    // Items like "Ruffle detail", "Polka dot pattern", "Sheer fabric" won't affect score
+    // because they don't match any entry in the ConstructionDatabase
+
+    // Special handling: detect unlined thin fabric (negative) vs unlined structured
+    const hasUnlined = constructionDetails.some(d => d.toLowerCase().includes("unlined"));
+    const isThinFabric = materials.includes("acetate") || materials.includes("viscose") || 
+                         materials.includes("rayon") || materials.includes("chiffon") ||
+                         materials.includes("silk");
+    
+    if (hasUnlined && isThinFabric && !constructionMatches.find(m => m.key === "unlined_thin_fabric")) {
+      const thinFabricEntry = constructionDatabase.find(d => d.key === "unlined_thin_fabric");
+      if (thinFabricEntry) {
+        constructionPoints += thinFabricEntry.points;
+        constructionMatches.push({
+          key: thinFabricEntry.key,
+          label: thinFabricEntry.label,
+          points: thinFabricEntry.points,
+          tier: thinFabricEntry.tier,
+          rationale: thinFabricEntry.rationale
+        });
+      }
+    }
+
+    // Origin bonus (kept separate)
+    let origin_bonus = 0;
+    const origin = (qualityData.country_of_origin || "").toLowerCase();
+    if (origin.includes("italy") || origin.includes("japan")) origin_bonus = 15;
+    else if (origin.includes("portugal") || origin.includes("spain") || origin.includes("france")) origin_bonus = 10;
+    else if (origin.includes("usa") || origin.includes("uk") || origin.includes("germany")) origin_bonus = 5;
+
+    constructionPoints += origin_bonus;
+
+    // Clamp to 0-100
+    const construction_truth = Math.max(0, Math.min(100, constructionPoints));
+
+    // 3. Luxury Signal Score
+    const luxury_signal_score = Math.min(100,
+      (qualityData.material_durability_score || 50) * 0.4 +
+      construction_truth * 0.3 +
+      (qualityData.brand_reputation_score || 50) * 0.3
+    );
+
+    // 4. Keep Index
+    const keep_index = Math.min(100,
+      longevity_score * 0.4 +
+      construction_truth * 0.2 +
+      luxury_signal_score * 0.2 +
+      (qualityData.review_score || 60) * 0.2
+    );
+
+    // 5. Cost Per Year
+    const avgYears = Math.max(1, (projectedYears.low + projectedYears.high) / 2);
+    const price = qualityData.price || inventoryItem?.current_price || 0;
+    const cost_per_year = price > 0 ? Math.round(price / avgYears) : 0;
+
+    return {
+      // Raw data
+      brand_name: qualityData.brand_name || inventoryItem?.brand,
+      product_category: category,
+      price: price,
+      comparable_value: qualityData.comparable_value || inventoryItem?.comparable_value,
+      materials: qualityData.materials,
+      construction_details: qualityData.construction_details || [],
+      country_of_origin: qualityData.country_of_origin,
+      image_url: inventoryItem?.image_url,
+      item_link: qualityData.item_link || inventoryItem?.item_link,
+
+      // Scores
+      longevity_score: Math.round(longevity_score),
+      projected_years_low: projectedYears.low,
+      projected_years_high: projectedYears.high,
+
+      construction_truth: Math.round(construction_truth),
+      construction_confidence_label: getConstructionConfidenceLabel(construction_truth),
+      origin_bonus: Math.round(origin_bonus),
+      construction_matches: constructionMatches,
+
+      luxury_signal_score: Math.round(luxury_signal_score),
+      luxury_label: getLuxuryLabel(luxury_signal_score),
+
+      keep_index: Math.round(keep_index),
+      keep_forecast: getKeepForecast(keep_index),
+
+      cost_per_year: cost_per_year,
+      avg_years: avgYears,
+
+      // Original scores for reference
+      material_durability_score: qualityData.material_durability_score,
+      construction_score: qualityData.construction_score,
+      brand_reputation_score: qualityData.brand_reputation_score,
+      review_score: qualityData.review_score,
+    };
+  };
+
+  const handleInventorySelect = (itemId) => {
+    setSelectedInventoryId(itemId);
+    setCriticNotes(null);
+
+    const item = testInventory.find(i => i.id === itemId);
+    const qualityData = qualityScores.find(q => q.test_inventory_id === itemId);
+
+    if (qualityData) {
+      const notes = calculateCriticNotes(qualityData, item);
+      setCriticNotes(notes);
+    }
+  };
+
+  const getLabelColor = (label) => {
+    switch (label) {
+      case "BUILT TO LAST":
+      case "TAILOR-LEVEL CRAFT":
+      case "STAPLE":
+        return "bg-green-100 text-green-800 border-green-300";
+      case "FEEL-GOOD OBJECT":
+      case "CONFIDENT CRAFT":
+      case "SIGNATURE":
+        return "bg-blue-100 text-blue-800 border-blue-300";
+      case "NOT ONE-AND-DONE":
+      case "SERVICEABLE BUILD":
+      case "FAST FASHION":
+        return "bg-amber-100 text-amber-800 border-amber-300";
+      case "HANDLE WITH CARE":
+      case "LANDFILL RISK":
+        return "bg-red-100 text-red-800 border-red-300";
+      default:
+        return "bg-stone-100 text-stone-800";
+    }
+  };
+
+  const getScoreColor = (score) => {
+    if (score >= 80) return "text-green-600";
+    if (score >= 60) return "text-blue-600";
+    if (score >= 40) return "text-amber-600";
+    return "text-red-600";
+  };
+
+  return (
+    <div className="min-h-screen bg-stone-50 p-6">
+      <div className="max-w-4xl mx-auto">
+        <div className="mb-8">
+          <h1 className="text-3xl font-light mb-2">Critic Notes</h1>
+          <p className="text-stone-600">Industrial quality metrics · Longevity forecasts · Cost-per-wear analysis</p>
+        </div>
+
+        {/* How It Works */}
+        <Card className="mb-6 bg-stone-900 text-white border-none">
+          <CardHeader>
+            <CardTitle className="text-white font-light tracking-wide">FOR HUMANS WHO WANT TO FEEL GOOD OWNING THINGS.</CardTitle>
+          </CardHeader>
+          <CardContent className="text-sm text-stone-300 space-y-2">
+            <p><strong className="text-white">LONGEVITY SCORE</strong> → How many years will this stay in your wardrobe?</p>
+            <p><strong className="text-white">CONSTRUCTION CONFIDENCE</strong> → How proud should you feel about the build?</p>
+            <p><strong className="text-white">LUXURY SIGNALS</strong> → Is this built to last or a fling?</p>
+            <p><strong className="text-white">KEEP vs TOSS FORECAST</strong> → Staple, Signature, or Landfill Risk?</p>
+          </CardContent>
+        </Card>
+
+        {/* Selection */}
+        <Card className="mb-6">
+          <CardHeader>
+            <CardTitle>Select Product</CardTitle>
+          </CardHeader>
+          <CardContent>
+            <Select value={selectedInventoryId} onValueChange={handleInventorySelect}>
+              <SelectTrigger>
+                <SelectValue placeholder="Choose a product with quality data..." />
+              </SelectTrigger>
+              <SelectContent>
+                {sortedInventory.map((item) => {
+                  const hasQuality = qualityScores.some(q => q.test_inventory_id === item.id);
+                  return (
+                    <SelectItem key={item.id} value={item.id} disabled={!hasQuality}>
+                      {item.brand} - {item.item_description?.substring(0, 40)}...
+                      {!hasQuality && " (no quality data)"}
+                    </SelectItem>
+                  );
+                })}
+              </SelectContent>
+            </Select>
+
+            {selectedInventoryId && !criticNotes && (
+              <Alert className="mt-4 bg-amber-50 border-amber-200">
+                <AlertDescription className="text-amber-800">
+                  No quality data found for this item. Run Quality Score analysis first.
+                </AlertDescription>
+              </Alert>
+            )}
+          </CardContent>
+        </Card>
+
+        {/* Critic Notes Display */}
+        {criticNotes && (
+          <div className="space-y-6">
+            {/* Header Card */}
+            <Card className="border-2 border-stone-900">
+              <CardContent className="pt-6">
+                <div className="flex gap-6 mb-4">
+                  {criticNotes.image_url && (
+                    <div className="w-32 h-40 flex-shrink-0">
+                      <img 
+                        src={criticNotes.image_url} 
+                        alt={criticNotes.brand_name}
+                        className="w-full h-full object-cover rounded-lg"
+                      />
+                    </div>
+                  )}
+                  <div className="flex-1 flex justify-between items-start">
+                    <div>
+                      <h2 className="text-2xl font-semibold">{criticNotes.brand_name}</h2>
+                      <p className="text-stone-500">{criticNotes.product_category}</p>
+                      {criticNotes.item_link && (
+                        <a 
+                          href={criticNotes.item_link} 
+                          target="_blank" 
+                          rel="noopener noreferrer"
+                          className="text-xs text-blue-600 hover:underline mt-1 inline-block"
+                        >
+                          View on retailer →
+                        </a>
+                      )}
+                    </div>
+                    <div className="text-right">
+                      <p className="text-2xl font-bold">${criticNotes.price}</p>
+                      {criticNotes.comparable_value && (
+                        <p className="text-sm text-stone-400 line-through">${criticNotes.comparable_value}</p>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Luxury Label Banner */}
+                <div className={`p-4 rounded-lg text-center mb-4 ${getLabelColor(criticNotes.luxury_label)}`}>
+                  <p className="text-xs tracking-widest mb-1">QUALITY LABEL</p>
+                  <p className="text-2xl font-bold tracking-wide">"{criticNotes.luxury_label}"</p>
+                  <p className="text-xs mt-1 opacity-75">MATERIAL · CONSTRUCTION · FUTURE SELF APPROVED</p>
+                </div>
+              </CardContent>
+            </Card>
+
+            {/* Metrics Grid */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {/* Longevity Score */}
+              <Card>
+                <CardHeader className="pb-2">
+                  <div className="flex items-center gap-2">
+                    <Clock className="w-5 h-5 text-stone-600" />
+                    <CardTitle className="text-sm font-medium tracking-wide">LONGEVITY SCORE</CardTitle>
+                  </div>
+                  <p className="text-xs text-stone-500">Estimated years in your wardrobe</p>
+                </CardHeader>
+                <CardContent>
+                  <div className="flex items-baseline gap-2 mb-2">
+                    <span className={`text-4xl font-bold ${getScoreColor(criticNotes.longevity_score)}`}>
+                      {criticNotes.projected_years_low}–{criticNotes.projected_years_high}
+                    </span>
+                    <span className="text-lg text-stone-500">YEARS</span>
+                  </div>
+                  <Progress value={criticNotes.longevity_score} className="h-2" />
+                  <p className="text-xs text-stone-400 mt-1">Score: {criticNotes.longevity_score}/100</p>
+                </CardContent>
+              </Card>
+
+              {/* Construction Confidence */}
+              <Card>
+                <CardHeader className="pb-2">
+                  <div className="flex items-center gap-2">
+                    <Hammer className="w-5 h-5 text-stone-600" />
+                    <CardTitle className="text-sm font-medium tracking-wide">CONSTRUCTION CONFIDENCE</CardTitle>
+                  </div>
+                  <p className="text-xs text-stone-500">How proud should you feel about the build?</p>
+                </CardHeader>
+                <CardContent>
+                  <Badge className={`text-sm px-3 py-1 mb-3 ${getLabelColor(criticNotes.construction_confidence_label)}`}>
+                    {criticNotes.construction_confidence_label}
+                  </Badge>
+                  <Progress value={criticNotes.construction_truth} className="h-2" />
+                  <p className="text-xs text-stone-400 mt-1">Score: {criticNotes.construction_truth}/100</p>
+                  {criticNotes.construction_matches && criticNotes.construction_matches.length > 0 && (
+                    <div className="mt-3 space-y-1">
+                      {criticNotes.construction_matches.map((match, idx) => (
+                        <div key={idx} className="flex items-center gap-2 text-xs">
+                          <span className={match.points >= 0 ? "text-green-600" : "text-red-600"}>
+                            {match.points >= 0 ? "+" : ""}{match.points}
+                          </span>
+                          <span className="text-stone-600">{match.label}</span>
+                          <Badge variant="outline" className="text-[10px] px-1 py-0">
+                            {match.tier}
+                          </Badge>
+                        </div>
+                      ))}
+                      {criticNotes.origin_bonus > 0 && (
+                        <div className="flex items-center gap-2 text-xs">
+                          <span className="text-green-600">+{criticNotes.origin_bonus}</span>
+                          <span className="text-stone-600">Origin bonus ({criticNotes.country_of_origin})</span>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  {(!criticNotes.construction_matches || criticNotes.construction_matches.length === 0) && (
+                    <p className="mt-3 text-xs text-stone-400 italic">No verified construction details found</p>
+                  )}
+                </CardContent>
+              </Card>
+
+              {/* Keep vs Toss Forecast */}
+              <Card>
+                <CardHeader className="pb-2">
+                  <div className="flex items-center gap-2">
+                    <TrendingUp className="w-5 h-5 text-stone-600" />
+                    <CardTitle className="text-sm font-medium tracking-wide">KEEP vs TOSS FORECAST</CardTitle>
+                  </div>
+                  <p className="text-xs text-stone-500">Will this become a staple or landfill?</p>
+                </CardHeader>
+                <CardContent>
+                  <Badge className={`text-lg px-4 py-2 mb-3 ${getLabelColor(criticNotes.keep_forecast)}`}>
+                    {criticNotes.keep_forecast}
+                  </Badge>
+                  <Progress value={criticNotes.keep_index} className="h-2" />
+                  <p className="text-xs text-stone-400 mt-1">Keep Index: {criticNotes.keep_index}/100</p>
+                  <p className="text-sm text-stone-600 mt-2">
+                    {criticNotes.keep_forecast === "STAPLE" && "High longevity, versatile style. A wardrobe anchor."}
+                    {criticNotes.keep_forecast === "SIGNATURE" && "Standout piece you'll reach for on special days."}
+                    {criticNotes.keep_forecast === "FAST FASHION" && "Looks good now, but trend risk + lower longevity."}
+                    {criticNotes.keep_forecast === "LANDFILL RISK" && "Short romance, quick breakup. Proceed with caution."}
+                  </p>
+                </CardContent>
+              </Card>
+
+              {/* Cost Per Year */}
+              <Card>
+                <CardHeader className="pb-2">
+                  <div className="flex items-center gap-2">
+                    <DollarSign className="w-5 h-5 text-stone-600" />
+                    <CardTitle className="text-sm font-medium tracking-wide">COST PER YEAR OF WEAR</CardTitle>
+                  </div>
+                  <p className="text-xs text-stone-500">Industrial cost analysis</p>
+                </CardHeader>
+                <CardContent>
+                  <div className="flex items-baseline gap-2 mb-2">
+                    <span className="text-4xl font-bold text-stone-900">${criticNotes.cost_per_year}</span>
+                    <span className="text-lg text-stone-500">/ YEAR</span>
+                  </div>
+                  <p className="text-sm text-stone-600">
+                    ${criticNotes.price} ÷ {criticNotes.avg_years} years = ${criticNotes.cost_per_year}/year
+                  </p>
+                  <p className="text-xs text-stone-400 mt-2">
+                    {criticNotes.cost_per_year < 50 && "Excellent value per year of ownership."}
+                    {criticNotes.cost_per_year >= 50 && criticNotes.cost_per_year < 100 && "Reasonable investment for quality."}
+                    {criticNotes.cost_per_year >= 100 && "Premium cost—make sure it's worth it."}
+                  </p>
+                </CardContent>
+              </Card>
+            </div>
+
+            {/* Score Breakdown */}
+            <Card>
+              <CardHeader>
+                <CardTitle className="text-sm tracking-wide">SCORE BREAKDOWN</CardTitle>
+              </CardHeader>
+              <CardContent>
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-4 text-center">
+                  <div className="p-3 bg-stone-50 rounded-lg">
+                    <p className="text-xs text-stone-500 mb-1">Material</p>
+                    <p className={`text-2xl font-bold ${getScoreColor(criticNotes.material_durability_score)}`}>
+                      {criticNotes.material_durability_score || "—"}
+                    </p>
+                  </div>
+                  <div className="p-3 bg-stone-50 rounded-lg">
+                    <p className="text-xs text-stone-500 mb-1">Construction</p>
+                    <p className={`text-2xl font-bold ${getScoreColor(criticNotes.construction_score)}`}>
+                      {criticNotes.construction_score || "—"}
+                    </p>
+                  </div>
+                  <div className="p-3 bg-stone-50 rounded-lg">
+                    <p className="text-xs text-stone-500 mb-1">Brand Rep</p>
+                    <p className={`text-2xl font-bold ${getScoreColor(criticNotes.brand_reputation_score)}`}>
+                      {criticNotes.brand_reputation_score || "—"}
+                    </p>
+                  </div>
+                  <div className="p-3 bg-stone-50 rounded-lg">
+                    <p className="text-xs text-stone-500 mb-1">Reviews</p>
+                    <p className={`text-2xl font-bold ${getScoreColor(criticNotes.review_score)}`}>
+                      {criticNotes.review_score || "—"}
+                    </p>
+                  </div>
+                </div>
+
+                {criticNotes.materials && (
+                  <div className="mt-4 pt-4 border-t border-stone-200">
+                    <p className="text-xs text-stone-500 mb-1">Materials</p>
+                    <p className="text-sm">{criticNotes.materials}</p>
+                  </div>
+                )}
+
+                {criticNotes.country_of_origin && (
+                  <div className="mt-2">
+                    <p className="text-xs text-stone-500 mb-1">Origin</p>
+                    <p className="text-sm">{criticNotes.country_of_origin}</p>
+                  </div>
+                )}
+              </CardContent>
+            </Card>
+
+            {/* Footer */}
+            <div className="text-center py-4">
+              <p className="text-xs text-stone-400 tracking-widest">
+                MATERIAL SCORE · CONSTRUCTION TRUTH · LUXURY SIGNALS
+              </p>
+              <p className="text-xs text-stone-500 mt-1">
+                FOR HUMANS WHO WANT TO FEEL GOOD OWNING THINGS.
+              </p>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

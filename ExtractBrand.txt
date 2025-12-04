@@ -1,0 +1,433 @@
+import { createClientFromRequest } from 'npm:@base44/sdk@0.8.4';
+
+Deno.serve(async (req) => {
+    try {
+        const base44 = createClientFromRequest(req);
+        
+        const user = await base44.auth.me();
+        if (!user) {
+            return Response.json({ error: 'Unauthorized' }, { status: 401 });
+        }
+
+        const body = await req.json();
+        const { url, brandId, brandName, syncAll } = body;
+
+        // Single brand sync mode
+        if (url || (brandId && brandName)) {
+            let targetUrl = url;
+            let targetBrandId = brandId;
+            let targetBrandName = brandName;
+
+            // If URL not provided, construct it from brand name
+            if (!targetUrl && targetBrandName) {
+                const urlFriendlyName = targetBrandName.toLowerCase()
+                    .replace(/\s+/g, '-')
+                    .replace(/[^a-z0-9-]/g, '');
+                targetUrl = `https://directory.goodonyou.eco/brand/${urlFriendlyName}`;
+            }
+
+            // If brand ID not provided, try to find it from TestInventory
+            if (!targetBrandId && targetBrandName) {
+                const testInventory = await base44.asServiceRole.entities.TestInventory.list();
+                const item = testInventory.find(i => i.brand === targetBrandName);
+                if (item) {
+                    targetBrandId = item.brand_id;
+                }
+            }
+
+            console.log(`Single brand sync: ${targetBrandName} -> ${targetUrl}`);
+            
+            // Extract data
+            const extractedData = await extractBrandData(base44, targetUrl, targetBrandName);
+
+            if (!extractedData.brand_found) {
+                // Store null record for brands not found
+                const nullBrandData = {
+                    brand_id: targetBrandId || 'manual-sync',
+                    brand_name: targetBrandName,
+                    brand_found: false,
+                    good_on_you_overall_rating: null,
+                    planet_rating: null,
+                    people_rating: null,
+                    animals_rating: null,
+                    raw_source_url: targetUrl
+                };
+
+                let existingRecord = null;
+                if (targetBrandId) {
+                    const existing = await base44.asServiceRole.entities.BrandScoreEngine.filter({
+                        brand_id: targetBrandId
+                    });
+                    existingRecord = existing[0];
+                }
+
+                if (existingRecord) {
+                    await base44.asServiceRole.entities.BrandScoreEngine.update(existingRecord.id, nullBrandData);
+                } else {
+                    await base44.asServiceRole.entities.BrandScoreEngine.create(nullBrandData);
+                }
+
+                return Response.json({
+                    success: true,
+                    brand_found: false,
+                    message: `Brand "${targetBrandName}" not found on Good On You`,
+                    data: nullBrandData,
+                    action: existingRecord ? 'updated' : 'created'
+                });
+            }
+
+            // Check if brand already exists
+            let existingRecord = null;
+            if (targetBrandId) {
+                const existing = await base44.asServiceRole.entities.BrandScoreEngine.filter({
+                    brand_id: targetBrandId
+                });
+                existingRecord = existing[0];
+            }
+
+            const brandScoreData = {
+                brand_id: targetBrandId || 'manual-sync',
+                ...extractedData,
+                raw_source_url: targetUrl
+            };
+
+            // Create or update
+            if (existingRecord) {
+                await base44.asServiceRole.entities.BrandScoreEngine.update(existingRecord.id, brandScoreData);
+            } else {
+                await base44.asServiceRole.entities.BrandScoreEngine.create(brandScoreData);
+            }
+
+            return Response.json({
+                success: true,
+                data: brandScoreData,
+                message: `Successfully synced ${targetBrandName}`,
+                action: existingRecord ? 'updated' : 'created'
+            });
+        }
+
+        // Sync all brands mode
+        console.log('Fetching TestInventory items...');
+        const testInventory = await base44.asServiceRole.entities.TestInventory.list();
+
+        // Get unique brand names and IDs
+        const brandMap = {};
+        testInventory.forEach(item => {
+            if (item.brand && item.brand_id) {
+                brandMap[item.brand_id] = item.brand;
+            }
+        });
+
+        const uniqueBrands = Object.entries(brandMap);
+        console.log(`Found ${uniqueBrands.length} unique brands to process`);
+
+        // Get existing brand scores
+        const existingBrandScores = await base44.asServiceRole.entities.BrandScoreEngine.list();
+        const existingByBrandId = {};
+        existingBrandScores.forEach(score => {
+            if (score.brand_id) {
+                existingByBrandId[score.brand_id] = score;
+            }
+        });
+
+        const results = [];
+        const errors = [];
+        const skipped = [];
+        const notFound = [];
+
+        // Process each brand
+        for (const [brandId, brandName] of uniqueBrands) {
+            try {
+                const urlFriendlyName = brandName.toLowerCase()
+                    .replace(/\s+/g, '-')
+                    .replace(/[^a-z0-9-]/g, '');
+                
+                const url = `https://directory.goodonyou.eco/brand/${urlFriendlyName}`;
+                
+                // Check if brand already exists
+                const existingRecord = existingByBrandId[brandId];
+                
+                if (existingRecord) {
+                    // Check if we need to update based on last_updated date
+                    console.log(`Checking if ${brandName} needs update...`);
+                    
+                    const extractedData = await extractBrandData(base44, url, brandName);
+                    
+                    if (!extractedData.brand_found) {
+                        console.log(`⊘ ${brandName} - not found on Good On You, storing null record`);
+                        
+                        // Store null record for brands not found
+                        const nullBrandData = {
+                            brand_id: brandId,
+                            brand_name: brandName,
+                            brand_found: false,
+                            good_on_you_overall_rating: null,
+                            planet_rating: null,
+                            people_rating: null,
+                            animals_rating: null,
+                            raw_source_url: url
+                        };
+
+                        await base44.asServiceRole.entities.BrandScoreEngine.update(existingRecord.id, nullBrandData);
+
+                        notFound.push({
+                            brand_name: brandName,
+                            url: url,
+                            status: 'updated'
+                        });
+                        continue;
+                    }
+                    
+                    // Compare last_updated dates
+                    if (existingRecord.last_updated === extractedData.last_updated) {
+                        console.log(`↷ Skipping ${brandName} - no changes since ${existingRecord.last_updated}`);
+                        skipped.push({
+                            brand_name: brandName,
+                            reason: 'No updates',
+                            last_updated: existingRecord.last_updated
+                        });
+                        continue;
+                    }
+                    
+                    // Update existing record
+                    const brandScoreData = {
+                        brand_id: brandId,
+                        ...extractedData,
+                        raw_source_url: url
+                    };
+                    
+                    await base44.asServiceRole.entities.BrandScoreEngine.update(existingRecord.id, brandScoreData);
+                    
+                    results.push({
+                        brand_name: brandName,
+                        status: 'updated',
+                        url: url,
+                        old_date: existingRecord.last_updated,
+                        new_date: extractedData.last_updated
+                    });
+                    
+                    console.log(`✓ Updated ${brandName} (${existingRecord.last_updated} → ${extractedData.last_updated})`);
+                } else {
+                    // New brand - extract and create
+                    console.log(`Processing new brand: ${brandName} -> ${url}`);
+                    
+                    const extractedData = await extractBrandData(base44, url, brandName);
+                    
+                    if (!extractedData.brand_found) {
+                        console.log(`⊘ ${brandName} - not found on Good On You, storing null record`);
+                        
+                        // Store null record for brands not found
+                        const nullBrandData = {
+                            brand_id: brandId,
+                            brand_name: brandName,
+                            brand_found: false,
+                            good_on_you_overall_rating: null,
+                            planet_rating: null,
+                            people_rating: null,
+                            animals_rating: null,
+                            raw_source_url: url
+                        };
+
+                        await base44.asServiceRole.entities.BrandScoreEngine.create(nullBrandData);
+
+                        notFound.push({
+                            brand_name: brandName,
+                            url: url,
+                            status: 'created'
+                        });
+                        continue;
+                    }
+
+                    const brandScoreData = {
+                        brand_id: brandId,
+                        ...extractedData,
+                        raw_source_url: url
+                    };
+
+                    await base44.asServiceRole.entities.BrandScoreEngine.create(brandScoreData);
+                    
+                    results.push({
+                        brand_name: brandName,
+                        status: 'created',
+                        url: url
+                    });
+
+                    console.log(`✓ Saved ${brandName} to BrandScoreEngine`);
+                }
+
+                // Add delay to avoid rate limiting
+                await new Promise(resolve => setTimeout(resolve, 2000));
+
+            } catch (error) {
+                console.error(`✗ Failed to process ${brandName}:`, error.message);
+                errors.push({
+                    brand_name: brandName,
+                    error: error.message,
+                    url: `https://directory.goodonyou.eco/brand/${brandName.toLowerCase().replace(/\s+/g, '-')}`
+                });
+            }
+        }
+
+        return Response.json({
+            success: true,
+            message: `Processed ${uniqueBrands.length} brands`,
+            stats: {
+                total: uniqueBrands.length,
+                successful: results.length,
+                not_found: notFound.length,
+                failed: errors.length,
+                skipped: skipped.length
+            },
+            results,
+            notFound,
+            errors,
+            skipped
+        });
+
+    } catch (error) {
+        console.error('Error syncing Good On You scores:', error);
+        return Response.json({ 
+            error: 'Sync failed',
+            details: error.message,
+            stack: error.stack
+        }, { status: 500 });
+    }
+});
+
+// Helper function to extract brand data
+async function extractBrandData(base44, url, brandName) {
+    const extractionSchema = {
+        type: "object",
+        properties: {
+            brand_name: { type: "string" },
+            brand_found: {
+                type: "boolean",
+                description: "Set to false if the brand page doesn't exist or brand is not found on Good On You"
+            },
+            good_on_you_overall_rating: { 
+                type: "number",
+                description: "Convert qualitative rating to 1-5 scale: 'We Avoid'=1, 'Not Good Enough'=2, 'It's A Start'=3, 'Good'=4, 'Great'=5. Return null if brand not found."
+            },
+            planet_rating: { 
+                type: "number",
+                description: "Convert qualitative rating to 1-5 scale: 'We Avoid'=1, 'Not Good Enough'=2, 'It's A Start'=3, 'Good'=4, 'Great'=5"
+            },
+            people_rating: { 
+                type: "number",
+                description: "Convert qualitative rating to 1-5 scale: 'We Avoid'=1, 'Not Good Enough'=2, 'It's A Start'=3, 'Good'=4, 'Great'=5"
+            },
+            animals_rating: { 
+                type: "number",
+                description: "Convert qualitative rating to 1-5 scale: 'We Avoid'=1, 'Not Good Enough'=2, 'It's A Start'=3, 'Good'=4, 'Great'=5"
+            },
+            certifications: { 
+                type: "array",
+                items: { type: "string" },
+                description: "List of certifications mentioned (e.g., GOTS, Fair Trade, B-Corp)"
+            },
+            materials_used: { 
+                type: "array",
+                items: { type: "string" },
+                description: "Key materials mentioned by the brand"
+            },
+            sustainability_highlights: { 
+                type: "array",
+                items: { type: "string" },
+                description: "Exactly 3 bullet points summarizing sustainability highlights"
+            },
+            people_labor_notes: { 
+                type: "array",
+                items: { type: "string" },
+                description: "Exactly 3 bullet points summarizing people/labor practices"
+            },
+            animal_welfare_notes: { 
+                type: "array",
+                items: { type: "string" },
+                description: "Exactly 3 bullet points summarizing animal welfare practices"
+            },
+            categories: { 
+                type: "array",
+                items: { type: "string" },
+                description: "Product categories offered by the brand"
+            },
+            shipping_info: { 
+                type: "string",
+                description: "Summary of shipping information if available"
+            },
+            price_tier: { 
+                type: "number",
+                description: "Price tier 1-5: '$'=1, '$$'=2, '$$$'=3, '$$$$'=4, '$$$$$'=5"
+            },
+            last_updated: { 
+                type: "string",
+                description: "Date when the brand info was last updated, in YYYY-MM-DD format"
+            }
+        },
+        required: ["brand_name", "brand_found"]
+    };
+
+    const extractedData = await base44.integrations.Core.InvokeLLM({
+        prompt: `You are a data extraction expert specialized in identifying whether a brand page exists on Good On You.
+
+Visit this URL: ${url}
+
+STEP 1 - CHECK IF PAGE EXISTS:
+Look for ANY of these indicators that mean the brand was NOT FOUND:
+- Page title contains "404" or "Not Found"
+- Text "Nothing to see here"
+- Text "Return home or search for a brand above"
+- Text "Brand not found"
+- Empty page with no brand ratings
+- Error message
+- No rating badges visible (We Avoid, Not Good Enough, It's A Start, Good, Great)
+
+CRITICAL RULE: If you find ANY of the above indicators, you MUST:
+- Set brand_found to FALSE
+- Set brand_name to the brand name from the URL (${brandName})
+- DO NOT MAKE UP OR GUESS any ratings
+- DO NOT fill in any rating numbers
+- Return null for ALL rating fields
+
+STEP 2 - ONLY IF BRAND PAGE EXISTS:
+If the page shows actual rating badges (We Avoid, Not Good Enough, It's A Start, Good, or Great), then set brand_found to true and extract:
+
+1. Brand name (from the page)
+2. brand_found: true
+3. Overall rating (convert: We Avoid=1, Not Good Enough=2, It's A Start=3, Good=4, Great=5)
+4. Planet rating (same conversion)
+5. People rating (same conversion)
+6. Animals rating (same conversion)
+7. Certifications
+8. Materials used
+9. 3 sustainability highlights
+10. 3 people/labor notes
+11. 3 animal welfare notes
+12. Product categories
+13. Shipping info
+14. Price tier ($=1, $$=2, $$$=3, $$$$=4, $$$$$=5)
+15. Last updated date (YYYY-MM-DD)
+
+REMEMBER: If there's ANY doubt whether the page exists, set brand_found to FALSE. Do not guess or make up data.`,
+        add_context_from_internet: true,
+        response_json_schema: extractionSchema
+    });
+
+    // Ensure all fields are properly null/empty when brand not found
+    if (extractedData.brand_found === false) {
+        extractedData.good_on_you_overall_rating = null;
+        extractedData.planet_rating = null;
+        extractedData.people_rating = null;
+        extractedData.animals_rating = null;
+        extractedData.price_tier = null;
+        extractedData.last_updated = null;
+        extractedData.certifications = [];
+        extractedData.materials_used = [];
+        extractedData.sustainability_highlights = [];
+        extractedData.people_labor_notes = [];
+        extractedData.animal_welfare_notes = [];
+        extractedData.categories = [];
+        extractedData.shipping_info = null;
+    }
+
+    return extractedData;
+}

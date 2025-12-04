@@ -1,0 +1,512 @@
+import { createClientFromRequest } from 'npm:@base44/sdk@0.8.4';
+
+Deno.serve(async (req) => {
+    try {
+        const base44 = createClientFromRequest(req);
+        
+        const user = await base44.auth.me();
+        if (!user) {
+            return Response.json({ error: 'Unauthorized' }, { status: 401 });
+        }
+
+        const body = await req.json();
+        const { personaId, testInventoryId, calculateAll } = body;
+
+        if (!personaId) {
+            return Response.json({ error: 'personaId is required' }, { status: 400 });
+        }
+
+        // Fetch the persona
+        const personas = await base44.asServiceRole.entities.TestPersona.filter({ persona_id: personaId });
+        if (!personas || personas.length === 0) {
+            return Response.json({ error: 'Persona not found' }, { status: 404 });
+        }
+        const persona = personas[0];
+
+        // Determine which items to process
+        let allItems = [];
+        if (calculateAll) {
+            allItems = await base44.asServiceRole.entities.TestInventory.list();
+        } else if (testInventoryId) {
+            const item = await base44.asServiceRole.entities.TestInventory.filter({ id: testInventoryId });
+            if (item && item.length > 0) {
+                allItems = [item[0]];
+            }
+        } else {
+            return Response.json({ error: 'Either testInventoryId or calculateAll must be provided' }, { status: 400 });
+        }
+
+        // Filter out items without style keywords
+        const itemsWithKeywords = allItems.filter(item => 
+            item.style_keywords && item.style_keywords.length > 0
+        );
+
+        console.log(`Filtered ${allItems.length - itemsWithKeywords.length} items without style keywords`);
+
+        // Further filter to only items that have at least one keyword match with persona
+        const personaKeywords = (persona.style_keywords || []).map(k => k.toLowerCase());
+        const itemsToProcess = itemsWithKeywords.filter(item => {
+            const itemKeywords = item.style_keywords.map(k => k.toLowerCase());
+            const hasMatch = itemKeywords.some(itemK => 
+                personaKeywords.some(personaK => 
+                    itemK === personaK || itemK.includes(personaK) || personaK.includes(itemK)
+                )
+            );
+            return hasMatch;
+        });
+
+        console.log(`Filtered ${itemsWithKeywords.length - itemsToProcess.length} items with no persona keyword matches`);
+
+        console.log(`Processing ${itemsToProcess.length} items for persona ${persona.name}`);
+
+        // Batch fetch all quality scores and brand scores upfront
+        const allQualityScores = await base44.asServiceRole.entities.QualityScoreEngine.list();
+        const allBrandScores = await base44.asServiceRole.entities.BrandScoreEngine.list();
+
+        // Create lookup maps for O(1) access
+        const qualityScoreMap = {};
+        allQualityScores.forEach(qs => {
+            if (qs.test_inventory_id) {
+                qualityScoreMap[qs.test_inventory_id] = qs;
+            }
+        });
+
+        const brandScoreMap = {};
+        allBrandScores.forEach(bs => {
+            if (bs.brand_id) {
+                brandScoreMap[bs.brand_id] = bs;
+            }
+        });
+
+        console.log(`Loaded ${allQualityScores.length} quality scores and ${allBrandScores.length} brand scores`);
+
+        // Batch fetch existing matches for this persona upfront
+        const allExistingMatches = await base44.asServiceRole.entities.PersonaInventoryMatch.filter({
+            persona_id: personaId
+        });
+        
+        // Create lookup map for existing matches
+        const existingMatchesMap = {};
+        allExistingMatches.forEach(match => {
+            if (match.test_inventory_id) {
+                existingMatchesMap[match.test_inventory_id] = match;
+            }
+        });
+        
+        console.log(`Loaded ${allExistingMatches.length} existing matches for persona`);
+
+        const results = [];
+        const errors = [];
+
+        for (const item of itemsToProcess) {
+            try {
+                // Lookup quality score from map
+                const qualityScore = qualityScoreMap[item.id] || null;
+
+                // Lookup brand score from map
+                const brandScore = item.brand_id ? (brandScoreMap[item.brand_id] || null) : null;
+
+                // Calculate individual match scores
+                const matchData = calculateMatchScores(item, qualityScore, brandScore, persona);
+
+                // Check if match already exists (from map)
+                const existingMatch = existingMatchesMap[item.id];
+
+                const matchRecord = {
+                    persona_id: personaId,
+                    test_inventory_id: item.id,
+                    image_url: item.image_url || null,
+                    item_description: item.item_description || null,
+                    brand_name: item.brand || null,
+                    price: item.current_price || item.price || null,
+                    match_score: matchData.overallScore,
+                    fit_score: matchData.fitScore,
+                    quality_score: matchData.qualityScore,
+                    sustainability_score: matchData.sustainabilityScore,
+                    value_score: matchData.valueScore,
+                    style_match_score: matchData.styleScore,
+                    color_match_score: matchData.colorScore,
+                    match_rationale: matchData.rationale,
+                    calculated_at: new Date().toISOString()
+                };
+
+                // DEBUG: Log the calculated scores
+                console.log(`DEBUG - Item ${item.id} scores:`, {
+                    match_score: matchData.overallScore,
+                    fit_score: matchData.fitScore,
+                    quality_score: matchData.qualityScore,
+                    sustainability_score: matchData.sustainabilityScore,
+                    value_score: matchData.valueScore
+                });
+
+                // DEBUG: Log the matchRecord right before saving
+                console.log(`DEBUG - About to save matchRecord for item ${item.id}:`, JSON.stringify(matchRecord, null, 2));
+
+                if (existingMatch) {
+                    await base44.asServiceRole.entities.PersonaInventoryMatch.update(existingMatch.id, matchRecord);
+                    results.push({ ...matchRecord, action: 'updated', item_description: item.item_description });
+                } else {
+                    await base44.asServiceRole.entities.PersonaInventoryMatch.create(matchRecord);
+                    results.push({ ...matchRecord, action: 'created', item_description: item.item_description });
+                }
+                
+                // Add small delay to avoid rate limits
+                await new Promise(resolve => setTimeout(resolve, 50));
+
+                console.log(`✓ Processed ${item.brand} - ${item.item_description?.substring(0, 50)} (Score: ${matchData.overallScore})`);
+
+            } catch (error) {
+                console.error(`✗ Failed to process item ${item.id}:`, error.message);
+                errors.push({
+                    item_id: item.id,
+                    item_description: item.item_description,
+                    error: error.message
+                });
+            }
+        }
+
+        // Sort results by match score descending
+        results.sort((a, b) => b.match_score - a.match_score);
+
+        return Response.json({
+            success: true,
+            persona: {
+                id: persona.persona_id,
+                name: persona.name
+            },
+            stats: {
+                total_processed: itemsToProcess.length,
+                successful: results.length,
+                failed: errors.length,
+                avg_match_score: results.length > 0 
+                    ? Math.round(results.reduce((sum, r) => sum + r.match_score, 0) / results.length) 
+                    : 0
+            },
+            top_matches: results.slice(0, 10),
+            all_results: results,
+            errors
+        });
+
+    } catch (error) {
+        console.error('Error calculating persona match scores:', error);
+        return Response.json({ 
+            error: 'Calculation failed',
+            details: error.message,
+            stack: error.stack
+        }, { status: 500 });
+    }
+});
+
+// Helper function: tokenize and normalize text
+function tokenizeText(text) {
+    if (!text) return [];
+    return text.toLowerCase()
+        .replace(/[^\w\s-]/g, ' ')
+        .split(/\s+/)
+        .filter(word => word.length > 2);
+}
+
+// Helper function: check if keyword matches any word in tokens (handles plurals, partial matches)
+function matchesKeyword(keyword, tokens) {
+    const keywordLower = keyword.toLowerCase().trim();
+    const keywordTokens = tokenizeText(keywordLower);
+    
+    for (const keywordToken of keywordTokens) {
+        for (const token of tokens) {
+            // Exact match
+            if (token === keywordToken) return { match: true, type: 'exact', word: token };
+            
+            // Plural/singular handling
+            if (token === keywordToken + 's' || keywordToken === token + 's') {
+                return { match: true, type: 'plural', word: token };
+            }
+            
+            // Partial match for longer words (min 5 chars, 80% similarity)
+            if (keywordToken.length >= 5 && token.length >= 5) {
+                if (token.includes(keywordToken) || keywordToken.includes(token)) {
+                    const similarity = Math.min(keywordToken.length, token.length) / Math.max(keywordToken.length, token.length);
+                    if (similarity >= 0.8) {
+                        return { match: true, type: 'partial', word: token };
+                    }
+                }
+            }
+        }
+    }
+    return { match: false };
+}
+
+// Helper function: enhanced category detection
+function detectCategory(itemText, categories) {
+    const tokens = tokenizeText(itemText);
+    const categoryMap = {
+        'tops': ['shirt', 'blouse', 'top', 'tee', 'sweater', 'cardigan', 'tank', 'cami', 'knit'],
+        'bottoms': ['pant', 'jean', 'trouser', 'skirt', 'short', 'legging'],
+        'dresses': ['dress', 'gown', 'frock', 'midi', 'maxi', 'mini'],
+        'outerwear': ['jacket', 'coat', 'blazer', 'parka', 'bomber', 'trench', 'cardigan', 'overcoat'],
+        'shoes': ['shoe', 'boot', 'sneaker', 'heel', 'sandal', 'flat', 'pump', 'loafer'],
+        'accessories': ['bag', 'purse', 'scarf', 'belt', 'hat', 'jewelry', 'necklace', 'earring', 'bracelet', 'watch']
+    };
+    
+    const matches = [];
+    for (const category of categories) {
+        const catLower = category.toLowerCase().trim();
+        const synonyms = categoryMap[catLower] || [catLower];
+        
+        for (const synonym of synonyms) {
+            if (tokens.some(token => token.includes(synonym) || synonym.includes(token))) {
+                matches.push({ category: catLower, synonym, confidence: 1.0 });
+                break;
+            }
+        }
+    }
+    return matches;
+}
+
+function calculateMatchScores(item, qualityScore, brandScore, persona) {
+    const rationale = [];
+    let styleScore = 0;
+    let categoryScore = 0;
+    let colorScore = 0;
+    let qualityScoreValue = 0;
+
+    // Tokenize item text once
+    const itemText = `${item.item_description || ''} ${item.brand || ''}`;
+    const itemTokens = tokenizeText(itemText);
+
+    // === STYLE SCORE (Sub-metric for Fit) ===
+    const matchingKeywords = [];
+    const partialMatches = [];
+    const avoidMatches = [];
+
+    // Check for avoid keywords first
+    if (persona.avoid_style_keywords && persona.avoid_style_keywords.length > 0) {
+        if (item.style_keywords && item.style_keywords.length > 0) {
+            const itemStyleKeywords = item.style_keywords.map(k => k.toLowerCase());
+
+            for (const avoidKeyword of persona.avoid_style_keywords) {
+                const avoidKeywordLower = avoidKeyword.toLowerCase();
+
+                for (const itemKeyword of itemStyleKeywords) {
+                    if (itemKeyword === avoidKeywordLower || 
+                        itemKeyword.includes(avoidKeywordLower) || 
+                        avoidKeywordLower.includes(itemKeyword)) {
+                        avoidMatches.push(avoidKeyword);
+                        break;
+                    }
+                }
+            }
+        } else {
+            // Fallback to text-based matching
+            for (const avoidKeyword of persona.avoid_style_keywords) {
+                const matchResult = matchesKeyword(avoidKeyword, itemTokens);
+                if (matchResult.match) {
+                    avoidMatches.push(avoidKeyword);
+                }
+            }
+        }
+    }
+
+    if (persona.style_keywords && persona.style_keywords.length > 0) {
+        // First, check if item has extracted style keywords
+        if (item.style_keywords && item.style_keywords.length > 0) {
+            // Direct matching against extracted style keywords
+            const itemStyleKeywords = item.style_keywords.map(k => k.toLowerCase());
+            
+            for (const personaKeyword of persona.style_keywords) {
+                const personaKeywordLower = personaKeyword.toLowerCase();
+                
+                // Check for exact or partial matches in item's style keywords
+                for (const itemKeyword of itemStyleKeywords) {
+                    if (itemKeyword === personaKeywordLower) {
+                        matchingKeywords.push(personaKeyword);
+                        break;
+                    } else if (itemKeyword.includes(personaKeywordLower) || personaKeywordLower.includes(itemKeyword)) {
+                        partialMatches.push(`${personaKeyword} (partial)`);
+                        break;
+                    }
+                }
+            }
+        } else {
+            // Fallback to text-based matching if no extracted keywords
+            for (const keyword of persona.style_keywords) {
+                const matchResult = matchesKeyword(keyword, itemTokens);
+                if (matchResult.match) {
+                    if (matchResult.type === 'exact') {
+                        matchingKeywords.push(keyword);
+                    } else {
+                        partialMatches.push(`${keyword} (${matchResult.type})`);
+                    }
+                }
+            }
+        }
+        
+        // Calculate base style score
+        if (matchingKeywords.length > 0 || partialMatches.length > 0) {
+            // Weight exact matches more heavily
+            const exactWeight = matchingKeywords.length * 1.0;
+            const partialWeight = partialMatches.length * 0.6;
+            const totalWeight = exactWeight + partialWeight;
+            const maxPossible = persona.style_keywords.length;
+
+            styleScore = Math.min(100, Math.round((totalWeight / maxPossible) * 120));
+
+            const allMatches = [...matchingKeywords, ...partialMatches];
+            rationale.push(`Style: ${allMatches.slice(0, 4).join(', ')}${allMatches.length > 4 ? ` +${allMatches.length - 4} more` : ''}`);
+        } else {
+            styleScore = 35;
+            rationale.push(`Style: no keyword matches`);
+        }
+
+        // Apply avoid keyword penalties
+        if (avoidMatches.length > 0) {
+            const penaltyPerMatch = 25; // Heavy penalty for each avoid match
+            const totalPenalty = Math.min(styleScore - 5, avoidMatches.length * penaltyPerMatch); // Don't go below 5
+            styleScore = Math.max(5, styleScore - totalPenalty);
+            rationale.push(`⚠ Avoid style: ${avoidMatches.slice(0, 2).join(', ')} (-${totalPenalty})`);
+        }
+    } else {
+        styleScore = 50;
+    }
+
+    // === CATEGORY FILTERING (No longer a score) ===
+    // Category filtering now happens upfront before scoring
+    const itemDescription = item.item_description?.toLowerCase() || '';
+    const preferredCategories = persona.category_preferences || [];
+    const preferredCategoryMatches = detectCategory(itemDescription, preferredCategories);
+    if (preferredCategoryMatches.length > 0) {
+        rationale.push(`✓ Preferred Category: ${preferredCategoryMatches.map(m => m.category).join(', ')}`);
+    }
+
+    // === COLOR SCORE (Sub-metric for Fit) ===
+    // This would require color extraction from item - simplified for now
+    const preferredColors = persona.color_palette_preferred?.map(c => c.toLowerCase()) || [];
+    const avoidColors = persona.color_palette_avoid?.map(c => c.toLowerCase()) || [];
+    
+    const itemColorText = itemText;
+    const hasPreferredColor = preferredColors.some(color => itemColorText.includes(color));
+    const hasAvoidColor = avoidColors.some(color => itemColorText.includes(color));
+    
+    if (hasAvoidColor) {
+        colorScore = 20;
+        rationale.push(`⚠ Avoid color detected`);
+    } else if (hasPreferredColor) {
+        colorScore = 100;
+        rationale.push(`✓ Preferred color match`);
+    } else {
+        colorScore = 60; // Neutral
+    }
+
+    // === CALCULATE CORE SCORES ===
+
+    // 1. FIT SCORE (40% weight) - Combines Style + Color
+    // Sub-weights: Style 60%, Color 40% (category is now a filter)
+    const fitScore = Math.round(
+        (styleScore * 0.60) +
+        (colorScore * 0.40)
+    );
+    rationale.push(`Fit Score: ${fitScore}/100 (style + color)`);
+
+    // 2. QUALITY SCORE (25% weight) - From Quality Engine
+    if (qualityScore && qualityScore.quality_score) {
+        qualityScoreValue = qualityScore.quality_score;
+        rationale.push(`Quality: ${qualityScoreValue}/100 (materials + construction + reviews)`);
+    } else {
+        qualityScoreValue = 50; // No quality data available
+        rationale.push(`Quality: 50/100 (no data)`);
+    }
+
+    // 3. SUSTAINABILITY SCORE (20% weight) - Brand + Materials
+    let sustainabilityScore = 50;
+    if (brandScore && brandScore.brand_found && brandScore.good_on_you_overall_rating) {
+        const brandRating = brandScore.good_on_you_overall_rating;
+        sustainabilityScore = (brandRating / 5) * 100;
+        
+        // Boost if persona cares about sustainability
+        if (persona.sustainability_priority > 0.7) {
+            if (brandRating >= 4) sustainabilityScore = 100;
+            else if (brandRating >= 3) sustainabilityScore = 70;
+            else sustainabilityScore = 40;
+        }
+        
+        rationale.push(`Sustainability: ${sustainabilityScore}/100 (brand rating ${brandRating}/5)`);
+    } else {
+        rationale.push(`Sustainability: 50/100 (no brand data)`);
+    }
+
+    // 4. VALUE SCORE (15% weight) - Price vs Worth
+    const itemPrice = item.current_price || item.price || 0;
+    const comparableValue = item.comparable_value || itemPrice;
+    const discountPercent = comparableValue > 0 ? ((comparableValue - itemPrice) / comparableValue) * 100 : 0;
+    
+    let valueScore = 50;
+    
+    // Factor 1: Discount/deal (30% of value score)
+    let dealScore = 50;
+    if (discountPercent > 50) dealScore = 100;
+    else if (discountPercent > 30) dealScore = 80;
+    else if (discountPercent > 20) dealScore = 70;
+    else if (discountPercent > 10) dealScore = 60;
+    
+    // Factor 2: Quality-to-price ratio (40% of value score)
+    let qualityPriceRatio = 50;
+    if (qualityScoreValue && itemPrice > 0) {
+        // High quality + low price = great value
+        // Low quality + high price = poor value
+        const costPerQualityPoint = itemPrice / qualityScoreValue;
+        if (costPerQualityPoint < 1) qualityPriceRatio = 100; // $1 per quality point or less
+        else if (costPerQualityPoint < 2) qualityPriceRatio = 80;
+        else if (costPerQualityPoint < 3) qualityPriceRatio = 60;
+        else if (costPerQualityPoint < 5) qualityPriceRatio = 40;
+        else qualityPriceRatio = 20;
+    }
+    
+    // Factor 3: Price sensitivity (30% of value score)
+    let priceFitScore = 50;
+    if (persona.price_sensitivity > 0.7) {
+        // Budget conscious
+        if (itemPrice < 50) priceFitScore = 100;
+        else if (itemPrice < 100) priceFitScore = 80;
+        else if (itemPrice < 150) priceFitScore = 50;
+        else priceFitScore = 20;
+    } else if (persona.price_sensitivity < 0.3) {
+        // Quality focused, price less important
+        priceFitScore = qualityScoreValue > 70 ? 90 : 70;
+    } else {
+        // Moderate
+        if (itemPrice < 150) priceFitScore = 80;
+        else if (itemPrice < 300) priceFitScore = 60;
+        else priceFitScore = 40;
+    }
+    
+    valueScore = Math.round(
+        (dealScore * 0.30) +
+        (qualityPriceRatio * 0.40) +
+        (priceFitScore * 0.30)
+    );
+    
+    if (discountPercent > 20) {
+        rationale.push(`Value: ${valueScore}/100 (${Math.round(discountPercent)}% off, quality ${qualityScoreValue})`);
+    } else {
+        rationale.push(`Value: ${valueScore}/100 ($${itemPrice}, quality ${qualityScoreValue})`);
+    }
+
+    // === CALCULATE OVERALL SCORE ===
+    // Fit: 40%, Quality: 25%, Sustainability: 20%, Value: 15%
+    const overallScore = Math.round(
+        (fitScore * 0.40) +
+        (qualityScoreValue * 0.25) +
+        (sustainabilityScore * 0.20) +
+        (valueScore * 0.15)
+    );
+
+    return {
+        overallScore,
+        fitScore,
+        qualityScore: qualityScoreValue,
+        sustainabilityScore,
+        valueScore,
+        styleScore,
+        colorScore,
+        rationale
+    };
+}

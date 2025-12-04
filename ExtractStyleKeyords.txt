@@ -1,0 +1,179 @@
+import { createClientFromRequest } from 'npm:@base44/sdk@0.8.4';
+
+Deno.serve(async (req) => {
+    try {
+        const base44 = createClientFromRequest(req);
+        
+        const user = await base44.auth.me();
+        if (!user) {
+            return Response.json({ error: 'Unauthorized' }, { status: 401 });
+        }
+
+        const body = await req.json();
+        const { itemLink, testInventoryId, extractAll } = body;
+
+        // Handle bulk extraction
+        if (extractAll) {
+            const allItems = await base44.asServiceRole.entities.TestInventory.list();
+            const items = allItems.filter(item => 
+                !item.style_keywords || item.style_keywords.length === 0
+            );
+
+            console.log(`Extracting style keywords for ${items.length} items`);
+
+            const results = [];
+            const errors = [];
+
+            for (const item of items) {
+                try {
+                    if (!item.item_link) {
+                        console.log(`Skipping item ${item.id} - no item_link`);
+                        continue;
+                    }
+
+                    const styleData = await extractStyleKeywordsFromUrl(base44, item.item_link, item.item_description);
+                    
+                    await base44.asServiceRole.entities.TestInventory.update(item.id, {
+                        style_keywords: styleData.style_keywords
+                    });
+
+                    results.push({
+                        item_id: item.id,
+                        item_description: item.item_description,
+                        style_keywords: styleData.style_keywords
+                    });
+
+                    console.log(`✓ Extracted keywords for: ${item.item_description?.substring(0, 50)}`);
+
+                    // Add delay to avoid rate limiting
+                    await new Promise(resolve => setTimeout(resolve, 1000));
+
+                } catch (error) {
+                    console.error(`✗ Failed to extract for item ${item.id}:`, error.message);
+                    errors.push({
+                        item_id: item.id,
+                        item_description: item.item_description,
+                        error: error.message
+                    });
+                }
+            }
+
+            return Response.json({
+                success: true,
+                stats: {
+                    total: items.length,
+                    successful: results.length,
+                    failed: errors.length
+                },
+                results,
+                errors
+            });
+        }
+
+        // Single item extraction
+        if (!itemLink && !testInventoryId) {
+            return Response.json({ 
+                error: 'Either itemLink or testInventoryId is required' 
+            }, { status: 400 });
+        }
+
+        let item = null;
+        let url = itemLink;
+
+        if (testInventoryId) {
+            const items = await base44.asServiceRole.entities.TestInventory.filter({ id: testInventoryId });
+            if (!items || items.length === 0) {
+                return Response.json({ error: 'Item not found' }, { status: 404 });
+            }
+            item = items[0];
+            url = item.item_link;
+        }
+
+        if (!url) {
+            return Response.json({ error: 'No URL available for this item' }, { status: 400 });
+        }
+
+        const styleData = await extractStyleKeywordsFromUrl(base44, url, item?.item_description);
+
+        // Save to database if testInventoryId provided
+        if (testInventoryId) {
+            await base44.asServiceRole.entities.TestInventory.update(testInventoryId, {
+                style_keywords: styleData.style_keywords
+            });
+        }
+
+        return Response.json({
+            success: true,
+            data: styleData,
+            saved: !!testInventoryId
+        });
+
+    } catch (error) {
+        console.error('Error extracting style keywords:', error);
+        return Response.json({ 
+            error: 'Extraction failed',
+            details: error.message 
+        }, { status: 500 });
+    }
+});
+
+async function extractStyleKeywordsFromUrl(base44, url, itemDescription) {
+    // First, fetch the webpage content
+    const response = await fetch(url);
+    const html = await response.text();
+
+    // Use LLM to extract style keywords - differentiating core from incidental
+    const prompt = `You are a fashion style expert. Analyze this product page and extract 5-8 precise CORE style keywords.
+
+Product URL: ${url}
+Product Title: ${itemDescription || 'Unknown'}
+
+CRITICAL DISTINCTION - Core vs Incidental:
+- CORE keywords: Define the PRIMARY style identity of the item (e.g., "minimal", "romantic", "tailored")
+- INCIDENTAL mentions: Passing references or secondary attributes (e.g., "classic button" in a modern dress)
+
+Extract ONLY core keywords that capture:
+1. PRIMARY aesthetic/vibe (e.g., "minimal", "romantic", "edgy", "classic", "bohemian")
+2. DEFINING design features (e.g., "tailored", "oversized", "structured", "flowing", "relaxed")
+3. MAIN style category (e.g., "casual", "formal", "modern", "vintage")
+4. DOMINANT mood/feeling (e.g., "elegant", "bold", "understated", "effortless")
+
+Guidelines:
+- Focus on CORE style attributes that DEFINE the item, not incidental mentions
+- If a keyword appears in product title or main description, it's likely core
+- If a keyword only appears once or in passing, it's likely incidental - skip it
+- Use lowercase, single words or short phrases
+- Be specific and descriptive
+- Avoid generic terms like "nice" or "good"
+- Avoid materials (silk, cotton) and colors (black, navy)
+- Extract 5-8 CORE keywords maximum
+- Rank by importance (most defining first)
+
+Example:
+✓ CORE: "minimal cardigan with clean lines" → ["minimal", "clean", "tailored"]
+✗ INCIDENTAL: "modern twist on a classic button" → don't extract "classic" - it's incidental
+
+Return the keywords as an array and include your reasoning about why each is CORE.`;
+
+    const result = await base44.integrations.Core.InvokeLLM({
+        prompt: prompt,
+        add_context_from_internet: false,
+        response_json_schema: {
+            type: "object",
+            properties: {
+                style_keywords: {
+                    type: "array",
+                    items: { type: "string" },
+                    description: "Array of 5-8 CORE style keywords, ranked by importance"
+                },
+                reasoning: {
+                    type: "string",
+                    description: "Brief explanation of why each keyword is CORE to the item's style identity"
+                }
+            },
+            required: ["style_keywords"]
+        }
+    });
+
+    return result;
+}

@@ -1,0 +1,564 @@
+import React, { useState, useMemo } from "react";
+import { base44 } from "@/api/base44Client";
+import { useQuery } from "@tanstack/react-query";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { Badge } from "@/components/ui/badge";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Loader2, Sparkles, Ruler, Wind, Layers, Move } from "lucide-react";
+
+// Material properties database for fit analysis
+const MATERIAL_PROPERTIES = {
+  viscose: { drape: 85, stretch: 20, structure: 30, weight: 'light-medium', breathability: 75 },
+  cotton: { drape: 50, stretch: 15, structure: 60, weight: 'medium', breathability: 85 },
+  wool: { drape: 60, stretch: 25, structure: 70, weight: 'medium-heavy', breathability: 65 },
+  silk: { drape: 95, stretch: 10, structure: 20, weight: 'light', breathability: 80 },
+  polyester: { drape: 40, stretch: 30, structure: 50, weight: 'light-medium', breathability: 30 },
+  linen: { drape: 45, stretch: 5, structure: 55, weight: 'light-medium', breathability: 95 },
+  cashmere: { drape: 70, stretch: 30, structure: 50, weight: 'light-medium', breathability: 70 },
+  metallic: { drape: 60, stretch: 5, structure: 40, weight: 'light', breathability: 20 },
+  spandex: { drape: 50, stretch: 95, structure: 30, weight: 'light', breathability: 40 },
+  elastane: { drape: 50, stretch: 95, structure: 30, weight: 'light', breathability: 40 },
+  nylon: { drape: 55, stretch: 35, structure: 45, weight: 'light', breathability: 25 },
+  rayon: { drape: 80, stretch: 15, structure: 35, weight: 'light', breathability: 70 },
+  acrylic: { drape: 40, stretch: 20, structure: 45, weight: 'light-medium', breathability: 20 },
+  leather: { drape: 30, stretch: 10, structure: 90, weight: 'heavy', breathability: 15 },
+  suede: { drape: 35, stretch: 15, structure: 85, weight: 'medium-heavy', breathability: 25 },
+};
+
+// Construction impact on fit
+const CONSTRUCTION_FIT_IMPACT = {
+  'lined': { structure: +20, warmth: +15, smoothness: +25 },
+  'fully lined': { structure: +25, warmth: +20, smoothness: +30 },
+  'double-breasted': { structure: +15, overlap: true, bustAccommodation: -10 },
+  'single-breasted': { structure: +10, overlap: false },
+  'zip fly': { structure: +5, easeOfWear: +10 },
+  'hook-and-bar': { structure: +8, waistDefinition: +15 },
+  'button front': { structure: +5, adjustability: +10 },
+  'welt pockets': { structure: +10, sleekness: +15 },
+  'patch pockets': { structure: +5, casualness: +20 },
+  'pleated': { ease: +25, hipAccommodation: +20 },
+  'darted': { waistDefinition: +20, structure: +15 },
+  'princess seams': { bustAccommodation: +25, waistDefinition: +20 },
+  'raglan sleeves': { shoulderAccommodation: +30, mobility: +25 },
+  'set-in sleeves': { structure: +15, shoulderDefinition: +20 },
+  'drop shoulder': { ease: +20, relaxedFit: +25 },
+};
+
+export default function FitNotesAdmin() {
+  const [productUrl, setProductUrl] = useState("");
+  const [selectedInventoryId, setSelectedInventoryId] = useState("");
+  const [isLoading, setIsLoading] = useState(false);
+  const [productData, setProductData] = useState(null);
+  const [fitNotes, setFitNotes] = useState([]);
+  const [error, setError] = useState(null);
+
+  const { data: materialDatabase } = useQuery({
+    queryKey: ['materialDatabase'],
+    queryFn: () => base44.entities.MaterialDatabase.list(),
+    initialData: [],
+  });
+
+  const { data: testInventory } = useQuery({
+    queryKey: ['testInventory'],
+    queryFn: () => base44.entities.TestInventory.list(),
+    initialData: [],
+  });
+
+  // Sort inventory alphabetically by brand + description
+  const sortedInventory = useMemo(() => {
+    return testInventory
+      .filter(item => item.item_link)
+      .sort((a, b) => {
+        const nameA = `${a.brand || ''} ${a.item_description || ''}`.toLowerCase();
+        const nameB = `${b.brand || ''} ${b.item_description || ''}`.toLowerCase();
+        return nameA.localeCompare(nameB);
+      });
+  }, [testInventory]);
+
+  // Fetch quality scores that may have materials/construction data
+  const { data: qualityScores } = useQuery({
+    queryKey: ['qualityScores'],
+    queryFn: () => base44.entities.QualityScoreEngine.list(),
+    initialData: [],
+  });
+
+  const handleInventorySelect = (itemId) => {
+    setSelectedInventoryId(itemId);
+    const item = testInventory.find(i => i.id === itemId);
+    if (item?.item_link) {
+      setProductUrl(item.item_link);
+    }
+    
+    // Check if we have quality data for this item
+    const qualityData = qualityScores.find(q => q.test_inventory_id === itemId);
+    if (qualityData && qualityData.materials) {
+      // Use existing quality data to generate fit notes immediately
+      setProductData({
+        brand_name: qualityData.brand_name || item?.brand,
+        product_category: qualityData.product_category || "Apparel",
+        materials: qualityData.materials,
+        construction_details: qualityData.construction_details || [],
+        care_instructions: qualityData.care_instructions,
+        color_family: qualityData.color_family,
+        price: qualityData.price || item?.current_price,
+        comparable_value: qualityData.comparable_value || item?.comparable_value
+      });
+      const notes = generateFitNotes({
+        materials: qualityData.materials,
+        construction_details: qualityData.construction_details || [],
+        product_category: qualityData.product_category
+      });
+      setFitNotes(notes);
+      setError(null);
+    }
+  };
+
+  const analyzeMaterials = (materialsString) => {
+    if (!materialsString) return null;
+
+    const components = [];
+    const regex = /(\d+)%\s*([a-zA-Z\s]+)/g;
+    let match;
+
+    while ((match = regex.exec(materialsString)) !== null) {
+      const percentage = parseInt(match[1]);
+      const material = match[2].trim().toLowerCase();
+      components.push({ material, percentage });
+    }
+
+    if (components.length === 0) return null;
+
+    // Calculate blended properties
+    let scores = { drape: 0, stretch: 0, structure: 0, breathability: 0 };
+    const weights = [];
+
+    components.forEach(({ material, percentage }) => {
+      const props = MATERIAL_PROPERTIES[material];
+      if (props) {
+        scores.drape += props.drape * (percentage / 100);
+        scores.stretch += props.stretch * (percentage / 100);
+        scores.structure += props.structure * (percentage / 100);
+        scores.breathability += props.breathability * (percentage / 100);
+        weights.push(props.weight);
+      }
+    });
+
+    // Determine overall weight
+    const weightOrder = ['light', 'light-medium', 'medium', 'medium-heavy', 'heavy'];
+    const avgWeightIndex = weights.length > 0 
+      ? weights.reduce((sum, w) => sum + weightOrder.indexOf(w), 0) / weights.length
+      : 2;
+    const overallWeight = weightOrder[Math.round(avgWeightIndex)] || 'medium';
+
+    return {
+      components,
+      scores,
+      overallWeight,
+      hasStretch: scores.stretch > 25,
+      isStructured: scores.structure > 55,
+      isDrapey: scores.drape > 65,
+    };
+  };
+
+  const analyzeConstruction = (constructionDetails) => {
+    if (!constructionDetails || constructionDetails.length === 0) return null;
+
+    const impacts = {
+      structure: 0,
+      ease: 0,
+      warmth: 0,
+      fitFeatures: [],
+    };
+
+    constructionDetails.forEach(detail => {
+      const detailLower = detail.toLowerCase();
+      
+      // Check for specific fit-relevant features
+      if (detailLower.includes('zip fly')) impacts.fitFeatures.push('zip_fly');
+      if (detailLower.includes('hook-and-bar') || detailLower.includes('hook and bar')) impacts.fitFeatures.push('hook_and_bar');
+      if (detailLower.includes('lined') || detailLower.includes('fully lined')) impacts.fitFeatures.push('lined');
+      if (detailLower.includes('elastic') && detailLower.includes('waist')) impacts.fitFeatures.push('elastic_waist');
+      if (!detailLower.includes('elastic') && (detailLower.includes('zip') || detailLower.includes('hook'))) {
+        impacts.fitFeatures.push('fixed_waist');
+      }
+      
+      Object.entries(CONSTRUCTION_FIT_IMPACT).forEach(([key, values]) => {
+        if (detailLower.includes(key)) {
+          if (values.structure) impacts.structure += values.structure;
+          if (values.ease) impacts.ease += values.ease;
+          if (values.warmth) impacts.warmth += values.warmth;
+        }
+      });
+    });
+
+    // Deduplicate fitFeatures
+    impacts.fitFeatures = [...new Set(impacts.fitFeatures)];
+
+    return impacts;
+  };
+
+  const generateFitNotes = (data) => {
+    const notes = [];
+
+    const materialAnalysis = analyzeMaterials(data.materials || "");
+    const constructionAnalysis = analyzeConstruction(data.construction_details || []);
+
+    // Safety guard — if both analyses are empty
+    if (!materialAnalysis && !constructionAnalysis) {
+      return [
+        {
+          icon: Ruler,
+          category: "Fit",
+          note: "Insufficient material or construction data available to determine fit."
+        }
+      ];
+    }
+
+    // Normalize weight
+    const weightClass = (materialAnalysis?.overallWeight || "").toLowerCase();
+
+    /* -----------------------------------------------------------
+     * 1. DRAPE / STRUCTURE
+     * ----------------------------------------------------------- */
+    if (materialAnalysis) {
+      if (materialAnalysis.isStructured) {
+        notes.push({
+          icon: Layers,
+          category: "Structure",
+          note: `Structured fabric holds its shape; maintains clean lines during movement.`
+        });
+      } else if (materialAnalysis.isDrapey) {
+        notes.push({
+          icon: Wind,
+          category: "Drape",
+          note: `Fluid ${weightClass}weight fabric with a soft fall; skims rather than clings.`
+        });
+      } else {
+        notes.push({
+          icon: Layers,
+          category: "Structure",
+          note: `Balanced structure and drape; gentle shaping with natural movement.`
+        });
+      }
+    }
+
+    /* -----------------------------------------------------------
+     * 2. STRETCH
+     * ----------------------------------------------------------- */
+    if (materialAnalysis) {
+      if (materialAnalysis.hasStretch) {
+        notes.push({
+          icon: Move,
+          category: "Stretch",
+          note: `Built-in stretch supports movement; stay true to size or size down for a closer fit.`
+        });
+      } else if (materialAnalysis.scores.stretch < 10) {
+        notes.push({
+          icon: Ruler,
+          category: "Fit",
+          note: `Minimal stretch; relies on cut and construction. Consider sizing up if between sizes.`
+        });
+      }
+    }
+
+    /* -----------------------------------------------------------
+     * 3. CONSTRUCTION — WAIST, LINING, FLY, ETC.
+     * ----------------------------------------------------------- */
+    const f = constructionAnalysis?.fitFeatures || [];
+
+    if (f.includes("fixed_waist") || f.includes("zip_fly") || f.includes("hook_and_bar")) {
+      notes.push({
+        icon: Ruler,
+        category: "Waist",
+        note: `Fixed waist with no adjustability; accurate waist measurement is essential for fit.`
+      });
+    }
+
+    if (f.includes("lined")) {
+      notes.push({
+        icon: Layers,
+        category: "Lining",
+        note: `Lined interior adds structure and smooth layering; reduces cling and friction.`
+      });
+    }
+
+    /* -----------------------------------------------------------
+     * 4. WEIGHT / LAYERING
+     * ----------------------------------------------------------- */
+    if (["light", "light-medium"].includes(weightClass)) {
+      notes.push({
+        icon: Wind,
+        category: "Weight",
+        note: `Lightweight enough for layering under jackets or wearing in mild weather.`
+      });
+    } else if (["medium-heavy", "heavy"].includes(weightClass)) {
+      notes.push({
+        icon: Layers,
+        category: "Weight",
+        note: `Substantial weight offers warmth and structure; limits layering underneath.`
+      });
+    }
+
+    /* -----------------------------------------------------------
+     * 5. CATEGORY-SPECIFIC LOGIC (BOTTOMS)
+     * ----------------------------------------------------------- */
+    const category = (data.product_category || "").toLowerCase();
+
+    if (category.match(/pant|bottom|trouser/)) {
+      if (data.construction_details?.some(d => d.toLowerCase().includes("slant pocket"))) {
+        notes.push({
+          icon: Ruler,
+          category: "Hip",
+          note: `Slant pockets sit at the hip; avoid overfilling to maintain a clean thigh line.`
+        });
+      }
+    }
+
+    /* -----------------------------------------------------------
+     * 6. SPECIAL MATERIAL FLAGS
+     * ----------------------------------------------------------- */
+    if ((data.materials || "").toLowerCase().includes("metallic")) {
+      notes.push({
+        icon: Sparkles,
+        category: "Fabric",
+        note: `Metallic fibers add texture; fabric may feel slightly less pliable than pure wovens.`
+      });
+    }
+
+    return notes.slice(0, 5);
+  };
+
+  const handleAnalyze = async () => {
+    if (!productUrl) {
+      setError("Please enter a product URL");
+      return;
+    }
+
+    setIsLoading(true);
+    setError(null);
+    setProductData(null);
+    setFitNotes([]);
+
+    try {
+      // Use the extractQualityData function to get product info
+      const response = await base44.functions.invoke('extractQualityData', {
+        itemLink: productUrl
+      });
+
+      if (response.data?.success && response.data?.data) {
+        const data = response.data.data;
+        setProductData(data);
+        const notes = generateFitNotes(data);
+        setFitNotes(notes);
+      } else {
+        setError(response.data?.error || "Failed to extract product data");
+      }
+    } catch (err) {
+      setError(err.message || "Analysis failed");
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  // Manual analysis for demo/testing
+  const handleManualAnalysis = () => {
+    const demoData = {
+      brand_name: "A.L.C.",
+      product_category: "Bottoms",
+      materials: "49% viscose, 46% cotton, 5% metallic fibers",
+      construction_details: [
+        "Zip fly with hook-and-bar closure",
+        "Front slant pockets",
+        "Purposefully crinkled texture"
+      ],
+      care_instructions: "Dry clean",
+      color_family: "Aged Bronze",
+      price: 239.97,
+      comparable_value: 595.00
+    };
+
+    setProductData(demoData);
+    const notes = generateFitNotes(demoData);
+    setFitNotes(notes);
+  };
+
+  return (
+    <div className="min-h-screen bg-stone-50 p-6">
+      <div className="max-w-4xl mx-auto">
+        <div className="mb-8">
+          <h1 className="text-3xl font-light mb-2">Fit Notes Generator</h1>
+          <p className="text-stone-600">Generate stylist-ready fit notes based on materials science and construction analysis</p>
+        </div>
+
+        {/* How It Works */}
+        <Card className="mb-6 bg-indigo-50 border-indigo-200">
+          <CardHeader>
+            <CardTitle className="text-indigo-900">How Fit Analysis Works</CardTitle>
+          </CardHeader>
+          <CardContent className="text-sm text-indigo-800 space-y-2">
+            <p><strong>Materials Science:</strong> Analyzes fabric composition to determine drape, stretch, structure, and weight.</p>
+            <p><strong>Construction Analysis:</strong> Evaluates closures, pockets, lining, and seaming for fit impact.</p>
+            <p><strong>No Reviews Used:</strong> All notes are objective, based solely on product specifications.</p>
+          </CardContent>
+        </Card>
+
+        {/* Input Section */}
+        <Card className="mb-6">
+          <CardHeader>
+            <CardTitle>Analyze Product</CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            <div>
+              <label className="text-sm font-medium text-stone-700 mb-2 block">
+                Select from Inventory
+              </label>
+              <Select value={selectedInventoryId} onValueChange={handleInventorySelect}>
+                <SelectTrigger>
+                  <SelectValue placeholder="Choose a product from inventory..." />
+                </SelectTrigger>
+                <SelectContent>
+                  {sortedInventory.map((item) => (
+                    <SelectItem key={item.id} value={item.id}>
+                      {item.brand} - {item.item_description?.substring(0, 50)}...
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+
+            {selectedInventoryId && !productData && (
+              <Alert className="bg-amber-50 border-amber-200">
+                <AlertDescription className="text-amber-800 text-sm">
+                  No quality data found for this item. Use the button below to fetch from URL (may be blocked by some sites).
+                </AlertDescription>
+              </Alert>
+            )}
+
+            <div className="flex gap-3">
+              <Input
+                value={productUrl}
+                onChange={(e) => setProductUrl(e.target.value)}
+                placeholder="https://www.nordstromrack.com/s/..."
+                className="flex-1"
+              />
+              <Button
+                onClick={handleAnalyze}
+                disabled={isLoading || !productUrl}
+                variant="outline"
+              >
+                {isLoading ? (
+                  <>
+                    <Loader2 className="w-4 h-4 mr-2 animate-spin" />
+                    Fetching...
+                  </>
+                ) : (
+                  "Fetch from URL"
+                )}
+              </Button>
+            </div>
+
+            <div className="text-center text-stone-500 text-sm">or</div>
+
+            <Button
+              variant="outline"
+              onClick={handleManualAnalysis}
+              className="w-full"
+            >
+              Test with Demo Data (A.L.C. Nielson Pants)
+            </Button>
+          </CardContent>
+        </Card>
+
+        {error && (
+          <Alert variant="destructive" className="mb-6">
+            <AlertDescription>{error}</AlertDescription>
+          </Alert>
+        )}
+
+        {/* Product Data Display */}
+        {productData && (
+          <Card className="mb-6">
+            <CardHeader>
+              <CardTitle className="flex items-center justify-between">
+                <span>{productData.brand_name}</span>
+                <Badge variant="outline">{productData.product_category}</Badge>
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              <div className="grid grid-cols-2 gap-4 text-sm">
+                <div>
+                  <p className="text-stone-500">Materials</p>
+                  <p className="font-medium">{productData.materials || "Not available"}</p>
+                </div>
+                <div>
+                  <p className="text-stone-500">Color</p>
+                  <p className="font-medium">{productData.color_family || "Not available"}</p>
+                </div>
+                <div>
+                  <p className="text-stone-500">Care</p>
+                  <p className="font-medium">{productData.care_instructions || "Not available"}</p>
+                </div>
+                <div>
+                  <p className="text-stone-500">Price</p>
+                  <p className="font-medium">
+                    ${productData.price}
+                    {productData.comparable_value && (
+                      <span className="text-stone-400 line-through ml-2">${productData.comparable_value}</span>
+                    )}
+                  </p>
+                </div>
+              </div>
+
+              {productData.construction_details && productData.construction_details.length > 0 && (
+                <div>
+                  <p className="text-stone-500 text-sm mb-2">Construction Details</p>
+                  <div className="flex flex-wrap gap-2">
+                    {productData.construction_details.map((detail, idx) => (
+                      <Badge key={idx} variant="secondary">{detail}</Badge>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </CardContent>
+          </Card>
+        )}
+
+        {/* Fit Notes Display */}
+        {fitNotes.length > 0 && (
+          <Card className="border-2 border-stone-900">
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2">
+                <Ruler className="w-5 h-5" />
+                Stylist Fit Notes
+              </CardTitle>
+            </CardHeader>
+            <CardContent>
+              <div className="space-y-4">
+                {fitNotes.map((note, idx) => (
+                  <div key={idx} className="flex items-start gap-4 p-4 bg-stone-50 rounded-lg">
+                    <div className="w-10 h-10 bg-stone-200 rounded-full flex items-center justify-center flex-shrink-0">
+                      <note.icon className="w-5 h-5 text-stone-700" />
+                    </div>
+                    <div>
+                      <Badge className="mb-2">{note.category}</Badge>
+                      <p className="text-stone-800">{note.note}</p>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="mt-6 pt-4 border-t border-stone-200">
+                <p className="text-xs text-stone-500 text-center">
+                  Generated from materials science and construction analysis • No customer reviews used
+                </p>
+              </div>
+            </CardContent>
+          </Card>
+        )}
+      </div>
+    </div>
+  );
+}

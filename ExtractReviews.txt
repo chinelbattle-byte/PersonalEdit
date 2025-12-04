@@ -1,0 +1,229 @@
+import { createClientFromRequest } from 'npm:@base44/sdk@0.8.4';
+import * as cheerio from 'npm:cheerio@1.0.0';
+
+Deno.serve(async (req) => {
+    try {
+        const base44 = createClientFromRequest(req);
+        
+        const user = await base44.auth.me();
+        if (!user) {
+            return Response.json({ error: 'Unauthorized' }, { status: 401 });
+        }
+
+        let body;
+        try {
+            body = await req.json();
+        } catch (e) {
+            return Response.json({ error: 'Invalid JSON body', details: e.message }, { status: 400 });
+        }
+        const { productUrl, testInventoryId, qualityScoreId, saveToDb = false } = body;
+
+        if (!productUrl) {
+            return Response.json({ 
+                error: 'Missing required parameter: productUrl'
+            }, { status: 400 });
+        }
+
+        const apiKey = Deno.env.get("SCRAPINGBEE_API_KEY");
+        if (!apiKey) {
+            return Response.json({ 
+                error: 'SCRAPINGBEE_API_KEY not configured'
+            }, { status: 500 });
+        }
+
+        console.log(`Scraping reviews from: ${productUrl}`);
+
+        // ScrapingBee API call with JavaScript rendering and premium proxy
+        const scrapingBeeUrl = new URL('https://app.scrapingbee.com/api/v1/');
+        scrapingBeeUrl.searchParams.set('api_key', apiKey);
+        scrapingBeeUrl.searchParams.set('url', productUrl);
+        scrapingBeeUrl.searchParams.set('render_js', 'true');
+        scrapingBeeUrl.searchParams.set('premium_proxy', 'true');
+        scrapingBeeUrl.searchParams.set('wait', '8000');
+        scrapingBeeUrl.searchParams.set('block_resources', 'false');
+        scrapingBeeUrl.searchParams.set('js_scenario', JSON.stringify({
+            instructions: [
+                { wait: 2000 },
+                { scroll_y: 1500 },
+                { wait: 2000 },
+                { scroll_y: 2500 },
+                { wait: 2000 }
+            ]
+        }));
+
+        const response = await fetch(scrapingBeeUrl.toString());
+        
+        if (!response.ok) {
+            const errorText = await response.text();
+            return Response.json({ 
+                error: 'ScrapingBee request failed',
+                status: response.status,
+                details: errorText
+            }, { status: 500 });
+        }
+
+        const html = await response.text();
+        
+        // Log what we found for debugging
+        const hasReviewKeyword = html.toLowerCase().includes('review');
+        const hasRated = html.includes('Rated');
+        const hasFit = html.includes('Fit:');
+        
+        console.log('HTML length:', html.length);
+        console.log('Contains "review":', hasReviewKeyword);
+        console.log('Contains "Rated":', hasRated);
+        console.log('Contains "Fit:":', hasFit);
+
+        // Extract review data using regex patterns
+        const extractionResult = extractReviews(html);
+
+        // Save reviews to database if requested
+        let savedReviews = [];
+        if (saveToDb && testInventoryId && extractionResult.reviews && extractionResult.reviews.length > 0) {
+            // Delete existing reviews for this inventory item
+            const existingReviews = await base44.asServiceRole.entities.ProductReview.filter({
+                test_inventory_id: testInventoryId
+            });
+            for (const review of existingReviews) {
+                await base44.asServiceRole.entities.ProductReview.delete(review.id);
+            }
+
+            // Save new reviews
+            for (const review of extractionResult.reviews) {
+                const reviewRecord = await base44.asServiceRole.entities.ProductReview.create({
+                    test_inventory_id: testInventoryId,
+                    quality_score_id: qualityScoreId || null,
+                    product_url: productUrl,
+                    reviewer_name: review.reviewerName || null,
+                    rating: review.rating || null,
+                    review_date: review.date || null,
+                    title: review.title || null,
+                    body: review.body || null,
+                    fit: review.fit || null,
+                    helpful_count: review.helpfulCount || 0,
+                    reviewer_height: review.reviewerStats?.height || null,
+                    reviewer_weight: review.reviewerStats?.weight || null,
+                    size_purchased: review.reviewerStats?.sizePurchased || null,
+                    usual_size: review.reviewerStats?.usualSize || null
+                });
+                savedReviews.push(reviewRecord);
+            }
+        }
+
+        return Response.json({
+            success: true,
+            productUrl,
+            htmlLength: html.length,
+            debugInfo: {
+                hasReviewKeyword,
+                hasRated,
+                hasFit
+            },
+            ...extractionResult,
+            savedReviews: savedReviews.length,
+            // Include samples for debugging
+            fitHtmlSample: extractFitContext(html),
+            reviewSectionSample: extractReviewSection(html)
+        });
+
+    } catch (error) {
+        console.error('Error scraping reviews:', error);
+        return Response.json({ 
+            error: 'Scraping failed',
+            details: error.message,
+            stack: error.stack
+        }, { status: 500 });
+    }
+});
+
+function extractReviews(html) {
+    const $ = cheerio.load(html);
+    const reviews = [];
+
+    // Target the main review container
+    $('#reviews-container .uJB02.yICDw').each((i, el) => {
+        const reviewContainer = $(el);
+
+        const reviewerName = reviewContainer.find('.YIkWW').text().trim();
+        const ratingText = reviewContainer.find('[id^="review-stars-"]').attr('aria-label');
+        const ratingMatch = ratingText ? ratingText.match(/Rated (\d+(?:\.\d+)?) out of 5/) : null;
+        const rating = ratingMatch ? parseFloat(ratingMatch[1]) : null;
+
+        const date = reviewContainer.find('.JQ22p .i_qtk').text().trim();
+        const title = reviewContainer.find('.gBRHe').text().trim();
+        const body = reviewContainer.find('._AFhR .cbVo0').text().trim();
+        const fit = reviewContainer.find('.ok1WY').text().replace('Fit:', '').trim() || null;
+
+        const helpfulCountText = reviewContainer.find('.yLx9a strong').text().trim();
+        const helpfulCount = parseInt(helpfulCountText) || 0;
+
+        const reviewerStats = {};
+        reviewContainer.find('.tZU29').each((j, rowEl) => {
+            const rowText = $(rowEl).text().trim();
+            if (rowText.includes('Height:')) reviewerStats.height = rowText.replace('Height:', '').trim();
+            if (rowText.includes('Weight:')) reviewerStats.weight = rowText.replace('Weight:', '').trim();
+            if (rowText.includes('Size purchased:')) reviewerStats.sizePurchased = rowText.replace('Size purchased:', '').trim();
+            if (rowText.includes('Usual size:')) reviewerStats.usualSize = rowText.replace('Usual size:', '').trim();
+        });
+
+        reviews.push({
+            index: i + 1,
+            reviewerName,
+            rating,
+            date,
+            title,
+            body,
+            fit,
+            helpfulCount,
+            reviewerStats
+        });
+    });
+
+    // Debug info
+    const reviewContainerExists = $('#reviews-container').length > 0;
+    const totalReviewElements = $('#reviews-container .uJB02.yICDw').length;
+
+    return {
+        reviews,
+        debug: {
+            reviewContainerExists,
+            totalReviewElements
+        }
+    };
+}
+
+function extractFitContext(html) {
+    // Find "Fit:" in HTML and extract surrounding 300 chars for debugging
+    const fitIndex = html.indexOf('Fit:');
+    if (fitIndex === -1) {
+        // Try other patterns
+        const altPatterns = ['fit:', 'Sizing', 'sizing', 'Size:', 'size:', 'True to size', 'Runs small', 'Runs large'];
+        for (const pattern of altPatterns) {
+            const idx = html.indexOf(pattern);
+            if (idx !== -1) {
+                const start = Math.max(0, idx - 100);
+                const end = Math.min(html.length, idx + 300);
+                return { pattern, sample: html.substring(start, end) };
+            }
+        }
+        return null;
+    }
+    
+    const start = Math.max(0, fitIndex - 100);
+    const end = Math.min(html.length, fitIndex + 200);
+    return { pattern: 'Fit:', sample: html.substring(start, end) };
+}
+
+function extractReviewSection(html) {
+    // Try to find the reviews section and return a chunk for analysis
+    const reviewPatterns = ['review', 'Review', 'customer-review', 'CustomerReview', 'ratings'];
+    for (const pattern of reviewPatterns) {
+        const idx = html.indexOf(pattern);
+        if (idx !== -1) {
+            const start = Math.max(0, idx - 50);
+            const end = Math.min(html.length, idx + 1000);
+            return { pattern, sample: html.substring(start, end) };
+        }
+    }
+    return null;
+}
