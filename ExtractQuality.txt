@@ -1,0 +1,807 @@
+import { createClientFromRequest } from 'npm:@base44/sdk@0.8.4';
+
+Deno.serve(async (req) => {
+  try {
+    const base44 = createClientFromRequest(req);
+
+    const user = await base44.auth.me();
+    if (!user) {
+      return Response.json({ error: "Unauthorized" }, { status: 401 });
+    }
+
+    const body = await req.json();
+    const { itemLink, testInventoryId, htmlContent } = body;
+
+    // Require either a URL or HTML content
+    if (!itemLink && !htmlContent) {
+      return Response.json(
+        { error: "Missing required parameter: provide either 'itemLink' (URL) or 'htmlContent'" },
+        { status: 400 }
+      );
+    }
+
+    let html = htmlContent;
+
+    // If no HTML provided but we have a URL, fetch the page directly
+    if (!html && itemLink) {
+      console.log(`Fetching page content from: ${itemLink}`);
+      
+      try {
+        const fetchResponse = await fetch(itemLink, {
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
+            'Accept-Language': 'en-US,en;q=0.5',
+            'Accept-Encoding': 'gzip, deflate, br',
+            'Connection': 'keep-alive',
+            'Upgrade-Insecure-Requests': '1',
+          }
+        });
+        
+        if (!fetchResponse.ok) {
+          const errorText = await fetchResponse.text();
+          console.error('Fetch error response:', errorText.substring(0, 500));
+          return Response.json(
+            { error: `Failed to fetch page: ${fetchResponse.status}`, details: errorText.substring(0, 500), url: itemLink },
+            { status: 400 }
+          );
+        }
+        
+        html = await fetchResponse.text();
+        console.log(`Fetched page content, length: ${html.length}`);
+        
+        // Debug: check if we got the key data sections
+        const hasDetailsSection = html.includes('details-and-size') || html.includes('Details &amp; Care') || html.includes('Details & Care');
+        const hasBrand = html.includes('data-testid="brand-name"') || html.includes('"brandName"');
+        console.log('Page quality check - hasDetailsSection:', hasDetailsSection, 'hasBrand:', hasBrand);
+        
+        if (!hasDetailsSection && !hasBrand) {
+          console.log('Warning: Page may be blocked or incomplete. First 2000 chars:', html.substring(0, 2000));
+        }
+      } catch (fetchError) {
+        console.error('Fetch error:', fetchError);
+        return Response.json(
+          { error: `Failed to fetch page: ${fetchError.message}`, url: itemLink },
+          { status: 400 }
+        );
+      }
+    }
+
+    console.log(`Extracting quality data from: ${itemLink || 'provided HTML content'}`);
+    console.log("HTML content length:", html.length);
+
+    if (html.length < 1000) {
+      return Response.json(
+        {
+          success: false,
+          error: "Page content is too small - may be blocked or invalid",
+          url: itemLink,
+        },
+        { status: 400 }
+      );
+    }
+
+    // 2) Pre-parse: VERIFIED data from the *primary* product block
+    const verified = extractNordstromRackDetailsAndSize(html);
+    console.log("VERIFIED DATA:", JSON.stringify(verified, null, 2));
+
+    // 3) JSON schema for LLM extraction (fill gaps only)
+    const extractionSchema = {
+      type: "object",
+      properties: {
+        page_found: {
+          type: "boolean",
+          description:
+            "Set to false if the page doesn't exist or product not found",
+        },
+        materials: {
+          type: "string",
+          description:
+            "Material composition (e.g., '60% wool, 40% polyester') from the HTML only.",
+        },
+        care_instructions: {
+          type: "string",
+          description: "Care instructions from the product page HTML",
+        },
+        construction_details: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "Construction details like 'double-breasted', 'welt pockets', 'lined', etc., from the HTML only.",
+        },
+        country_of_origin: {
+          type: "string",
+          description:
+            "Country where the item is made (e.g., 'Made in Italy', 'Imported')",
+        },
+        hardware_details: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "Hardware quality indicators like 'YKK zipper', 'metal hardware', 'horn buttons', etc.",
+        },
+        brand_name: {
+          type: "string",
+          description: "Brand name exactly as shown in HTML",
+        },
+        average_review_score: {
+          type: "number",
+          description: "Average review score (0-5 scale) from HTML reviews UI",
+        },
+        total_reviews: {
+          type: "number",
+          description: "Total number of reviews from HTML reviews UI",
+        },
+        price: {
+          type: "number",
+          description: "Current price from HTML",
+        },
+        comparable_value: {
+          type: "number",
+          description: "Original/compare-at price from HTML if shown",
+        },
+        product_category: {
+          type: "string",
+          description: "Product category (e.g., 'Outerwear', 'Tops', 'Dresses')",
+        },
+        color_family: {
+          type: "string",
+          description: "Primary color from HTML",
+        },
+        fit_notes: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "3-5 stylist-ready fit bullets, max 130 chars each, based ONLY on review HTML",
+        },
+        review_sentiment_analysis: {
+          type: "object",
+          description: "Detailed sentiment analysis from customer review HTML",
+          properties: {
+            material_feedback: {
+              type: "object",
+              properties: {
+                positive: { type: "array", items: { type: "string" } },
+                negative: { type: "array", items: { type: "string" } },
+                sentiment_score: { type: "number" },
+              },
+            },
+            construction_feedback: {
+              type: "object",
+              properties: {
+                positive: { type: "array", items: { type: "string" } },
+                negative: { type: "array", items: { type: "string" } },
+                sentiment_score: { type: "number" },
+              },
+            },
+            durability_feedback: {
+              type: "object",
+              properties: {
+                positive: { type: "array", items: { type: "string" } },
+                negative: { type: "array", items: { type: "string" } },
+                sentiment_score: { type: "number" },
+              },
+            },
+            fit_feedback: {
+              type: "object",
+              properties: {
+                sizing_notes: { type: "array", items: { type: "string" } },
+                comfort_notes: { type: "array", items: { type: "string" } },
+              },
+            },
+          },
+        },
+      },
+      required: ["page_found"],
+    };
+
+    // Limit HTML size to keep prompt within token budget
+    const productHtml = html.slice(0, 120000);
+
+    // 4) LLM extraction – HTML only, no internet context
+    const extractedData = await base44.integrations.Core.InvokeLLM({
+      prompt: `
+You are a product data extraction engine.
+
+You are given:
+1) VERIFIED product facts already scraped from the SAME HTML.
+2) The raw HTML of the Nordstrom Rack product page.
+
+RULES (CRITICAL):
+- Use ONLY the HTML provided below. Do NOT browse the internet.
+- NEVER invent or guess values.
+- If something is not clearly present in the HTML, set that field to null.
+- VERIFIED data is the source of truth. Do NOT override it, only fill gaps.
+
+VERIFIED DATA (from pre-parsing):
+- Brand: ${verified.brandName ?? "Not found"}
+- Product Title: ${verified.productTitle ?? "Not found"}
+- Materials: ${verified.materials ?? "Not found"}
+- Care Instructions: ${verified.careInstructions ?? "Not found"}
+- Construction Details: ${verified.constructionDetails?.join(", ") ?? "Not found"}
+- Current Price: ${verified.currentPrice ?? "Not found"}
+- Comparable Value: ${verified.comparableValue ?? "Not found"}
+- Color: ${verified.colorFamily ?? "Not found"}
+- Category: ${verified.productCategory ?? "Not found"}
+- Country of Origin: ${verified.countryOfOrigin ?? "Not found"}
+
+When extracting:
+- If VERIFIED DATA has a non-"Not found" value for a field, USE that value.
+- Only extract additional fields that are clearly visible in the HTML.
+- For materials, care, origin, construction details, and prices, you MUST match exact text present in the HTML.
+- For reviews and fit notes, rely ONLY on the reviews section in the HTML. If there are no reviews in the HTML, set:
+  - fit_notes = []
+  - review_sentiment_analysis = null
+  - average_review_score = null
+  - total_reviews = 0
+
+EXTRACTION TARGETS:
+1. materials
+2. care_instructions
+3. construction_details
+4. country_of_origin
+5. hardware_details
+6. brand_name
+7. average_review_score
+8. total_reviews
+9. price
+10. comparable_value
+11. product_category
+12. color_family
+13. fit_notes
+14. review_sentiment_analysis
+
+----- PRODUCT HTML START -----
+${productHtml}
+----- PRODUCT HTML END -----
+      `,
+      add_context_from_internet: false,
+      response_json_schema: extractionSchema,
+    });
+
+    console.log("RAW extractedData (pre-merge):", {
+      materials: extractedData.materials,
+      care_instructions: extractedData.care_instructions,
+      construction_details: extractedData.construction_details,
+      country_of_origin: extractedData.country_of_origin,
+      price: extractedData.price,
+      comparable_value: extractedData.comparable_value,
+      average_review_score: extractedData.average_review_score,
+      total_reviews: extractedData.total_reviews,
+      fit_notes: extractedData.fit_notes,
+    });
+
+    // If LLM didn't mark page_found, infer from HTML size
+    if (typeof extractedData.page_found !== "boolean") {
+      extractedData.page_found = html.length > 1000;
+    }
+
+    if (!extractedData.page_found) {
+      return Response.json({
+        success: false,
+        error: "Product page not found or invalid",
+        url: itemLink,
+      });
+    }
+
+    // 5) Enforce VERIFIED DATA overrides + validate against HTML
+    const merged = mergeAndValidateExtractedData(extractedData, verified, html);
+
+    // 6) Calculate quality scores
+    const scores = calculateQualityScores(merged);
+
+    // 7) Brand reputation score (Good On You → People/Planet/Animals)
+    let brandReputationScore = 70;
+    const brandReasoning = [];
+
+    if (testInventoryId) {
+      try {
+        const testInventoryItem = await base44.asServiceRole.entities.TestInventory.filter({
+          id: testInventoryId,
+        });
+
+        if (testInventoryItem.length > 0 && testInventoryItem[0].brand_id) {
+          const brandScores = await base44.asServiceRole.entities.BrandScoreEngine.filter({
+            brand_id: testInventoryItem[0].brand_id,
+          });
+
+          if (brandScores.length > 0) {
+            const bs = brandScores[0];
+
+            const peopleScore = bs.people_rating ? (bs.people_rating / 5) * 100 : 50;
+            const planetScore = bs.planet_rating ? (bs.planet_rating / 5) * 100 : 50;
+            const animalsScore = bs.animals_rating ? (bs.animals_rating / 5) * 100 : 50;
+
+            brandReputationScore = peopleScore * 0.4 + planetScore * 0.4 + animalsScore * 0.2;
+
+            if (bs.people_rating)
+              brandReasoning.push(`People: ${bs.people_rating}/5 (labor practices)`);
+            if (bs.planet_rating)
+              brandReasoning.push(`Planet: ${bs.planet_rating}/5 (environmental impact)`);
+            if (bs.animals_rating)
+              brandReasoning.push(`Animals: ${bs.animals_rating}/5 (animal welfare)`);
+
+            if (bs.certifications && bs.certifications.length > 0) {
+              const certBonus = Math.min(10, bs.certifications.length * 3);
+              brandReputationScore += certBonus;
+              brandReasoning.push(`${bs.certifications.length} certifications: +${certBonus}`);
+            }
+
+            brandReputationScore = Math.min(100, brandReputationScore);
+          }
+        }
+      } catch (err) {
+        console.log("Could not fetch brand reputation score:", err?.message ?? err);
+      }
+    }
+
+    if (brandReasoning.length === 0) {
+      brandReasoning.push(`Default brand score: ${brandReputationScore}`);
+    }
+
+    const qualityData = {
+      test_inventory_id: testInventoryId,
+      item_link: itemLink,
+      ...merged,
+      ...scores,
+      brand_reputation_score: brandReputationScore,
+      brand_reasoning: brandReasoning,
+      quality_score: calculateFinalScore(scores, brandReputationScore),
+    };
+
+    // 8) Persist
+    if (testInventoryId) {
+      const existing = await base44.asServiceRole.entities.QualityScoreEngine.filter({
+        test_inventory_id: testInventoryId,
+      });
+
+      if (existing.length > 0) {
+        await base44.asServiceRole.entities.QualityScoreEngine.update(existing[0].id, qualityData);
+      } else {
+        await base44.asServiceRole.entities.QualityScoreEngine.create(qualityData);
+      }
+    }
+
+    return Response.json({
+      success: true,
+      data: qualityData,
+      message: "Successfully extracted quality data",
+    });
+  } catch (error) {
+    console.error("Error extracting quality data:", error);
+    return Response.json(
+      {
+        error: "Extraction failed",
+        details: error?.message,
+        stack: error?.stack,
+      },
+      { status: 500 }
+    );
+  }
+});
+
+/**
+ * PRE-PARSER: tightly scoped to the Nordstrom Rack #details-and-size block
+ */
+function extractNordstromRackDetailsAndSize(html) {
+  const data = {};
+  const lower = html.toLowerCase();
+
+  // 1) Narrow to #details-and-size block
+  let detailsBlock = "";
+  const detailsIndex = lower.indexOf('id="details-and-size"');
+  if (detailsIndex !== -1) {
+    detailsBlock = html.slice(detailsIndex, detailsIndex + 8000);
+  } else {
+    detailsBlock = html;
+  }
+
+  const detailsLower = detailsBlock.toLowerCase();
+
+  // 2) Size info
+  const sizeInfo = [];
+  const sizeHeaderIdx = detailsLower.indexOf(">size info<") !== -1
+    ? detailsLower.indexOf(">size info<")
+    : detailsLower.indexOf("size info");
+  if (sizeHeaderIdx !== -1) {
+    const sizeChunk = detailsBlock.slice(sizeHeaderIdx, sizeHeaderIdx + 2000);
+    const liMatches = sizeChunk.match(/<li[^>]*>([\s\S]*?)<\/li>/gi) || [];
+    for (const li of liMatches) {
+      const text = stripTags(li).trim();
+      if (text) sizeInfo.push(text);
+    }
+  }
+  if (sizeInfo.length) {
+    data.sizeInfo = sizeInfo;
+  }
+
+  // 3) Details & care block
+  let detailsCareBlock = "";
+  const detailsCareIdx = detailsLower.indexOf(">details &amp; care<") !== -1
+    ? detailsLower.indexOf(">details &amp; care<")
+    : detailsLower.indexOf("details & care");
+  if (detailsCareIdx !== -1) {
+    detailsCareBlock = detailsBlock.slice(detailsCareIdx, detailsCareIdx + 4000);
+  } else {
+    detailsCareBlock = detailsBlock;
+  }
+
+  // 3a) Construction details + materials + care + origin from <ul> list
+  const constructionDetails = [];
+  const liMatches = detailsCareBlock.match(/<li[^>]*>([\s\S]*?)<\/li>/gi) || [];
+  for (const li of liMatches) {
+    const text = stripTags(li).trim();
+    if (!text) continue;
+
+    const lowerText = text.toLowerCase();
+
+    // Materials
+    if (/\d+%\s*[a-z]/i.test(text) && !data.materials) {
+      data.materials = text;
+      continue;
+    }
+
+    // Care
+    if (
+      lowerText.includes("dry clean") ||
+      lowerText.includes("machine wash") ||
+      lowerText.includes("hand wash")
+    ) {
+      data.careInstructions = text;
+      continue;
+    }
+
+    // Country of origin
+    if (
+      lowerText.includes("imported") ||
+      lowerText.startsWith("made in ") ||
+      lowerText.includes("made in ")
+    ) {
+      data.countryOfOrigin = text;
+      continue;
+    }
+
+    // Ignore item ID
+    if (lowerText.startsWith("item #")) {
+      continue;
+    }
+
+    constructionDetails.push(text);
+  }
+
+  if (constructionDetails.length) {
+    data.constructionDetails = constructionDetails;
+  }
+
+  // 4) Brand + title
+  const brandMatch =
+    html.match(/data-testid="brand-name"[^>]*>([^<]+)/) ||
+    html.match(/"brandName":"([^"]+)"/);
+  if (brandMatch) {
+    data.brandName = brandMatch[1].trim();
+  }
+
+  const titleMatch =
+    html.match(/data-testid="product-title"[^>]*>([^<]+)/) ||
+    html.match(/"productTitle":"([^"]+)"/);
+  if (titleMatch) {
+    data.productTitle = titleMatch[1].trim();
+  }
+
+  // 5) Prices
+  const priceMatches = detailsBlock.match(/\$(\d+(?:\.\d{2})?)/g);
+  if (priceMatches && priceMatches.length > 0) {
+    const prices = priceMatches
+      .map((p) => parseFloat(p.replace("$", "")))
+      .sort((a, b) => a - b);
+    if (prices.length >= 2) {
+      data.currentPrice = prices[0];
+      data.comparableValue = prices[prices.length - 1];
+    } else {
+      data.currentPrice = prices[0];
+    }
+  }
+
+  // 6) Color
+  const colorMatch =
+    html.match(/"color":"([^"]+)"/i) ||
+    html.match(/color[:\s]+([A-Za-z\s]+)/i);
+  if (colorMatch) {
+    data.colorFamily = colorMatch[1].trim();
+  }
+
+  // 7) Category
+  const categorySource = (data.productTitle || detailsBlock).toLowerCase();
+  if (categorySource.includes("coat")) {
+    data.productCategory = "Outerwear";
+  } else if (categorySource.includes("dress")) {
+    data.productCategory = "Dresses";
+  } else if (categorySource.includes("pants") || categorySource.includes("trouser")) {
+    data.productCategory = "Bottoms";
+  } else if (
+    categorySource.includes("shirt") ||
+    categorySource.includes("top") ||
+    categorySource.includes("blouse")
+  ) {
+    data.productCategory = "Tops";
+  }
+
+  return data;
+}
+
+/**
+ * Merge LLM data with VERIFIED data and validate against HTML for core fields.
+ */
+function mergeAndValidateExtractedData(extracted, verified, html) {
+  const merged = { ...extracted };
+
+  const useVerified = (field, verifiedValue) => {
+    if (
+      verifiedValue !== undefined &&
+      verifiedValue !== null &&
+      verifiedValue !== "" &&
+      verifiedValue !== "Not found"
+    ) {
+      merged[field] = verifiedValue;
+    }
+  };
+
+  useVerified("brand_name", verified.brandName);
+  useVerified("materials", verified.materials);
+  useVerified("care_instructions", verified.careInstructions);
+  useVerified("country_of_origin", verified.countryOfOrigin);
+  useVerified("construction_details", verified.constructionDetails);
+  useVerified("price", verified.currentPrice);
+  useVerified("comparable_value", verified.comparableValue);
+  useVerified("color_family", verified.colorFamily);
+  useVerified("product_category", verified.productCategory);
+
+  // If no fit_notes from reviews, use size info as low-signal note
+  if ((!merged.fit_notes || merged.fit_notes.length === 0) && verified.sizeInfo) {
+    const trueToSize = verified.sizeInfo.find((s) =>
+      s.toLowerCase().includes("runs true to size")
+    );
+    if (trueToSize) {
+      merged.fit_notes = [trueToSize];
+    }
+  }
+
+  // VALIDATION: ensure fields actually appear in HTML
+  const htmlLower = html.toLowerCase();
+
+  const validateStringField = (field) => {
+    const value = merged[field];
+    if (typeof value === "string" && value.trim()) {
+      if (!htmlLower.includes(value.toLowerCase().trim())) {
+        console.log(`Validation: dropping ${field} because it does not appear in HTML`, value);
+        merged[field] = null;
+      }
+    }
+  };
+
+  validateStringField("materials");
+  validateStringField("care_instructions");
+  validateStringField("country_of_origin");
+
+  // Validate construction_details
+  if (Array.isArray(merged.construction_details)) {
+    merged.construction_details = merged.construction_details.filter(
+      (d) => htmlLower.includes(d.toLowerCase())
+    );
+  }
+
+  return merged;
+}
+
+function stripTags(s) {
+  return s.replace(/<\/?[^>]+>/g, " ");
+}
+
+function calculateQualityScores(data) {
+  // Material Durability Score (0-100)
+  let materialScore = 50;
+  const materialReasons = ['Base score: 50'];
+
+  if (data.materials) {
+    const materials = data.materials.toLowerCase();
+
+    // High quality natural fibers
+    if (materials.includes('cashmere')) {
+      materialScore += 20;
+      materialReasons.push('Cashmere: +20');
+    } else if (materials.includes('merino')) {
+      materialScore += 18;
+      materialReasons.push('Merino wool: +18');
+    } else if (materials.includes('wool')) {
+      materialScore += 15;
+      materialReasons.push('Wool: +15');
+    }
+
+    if (materials.includes('silk')) {
+      materialScore += 15;
+      materialReasons.push('Silk: +15');
+    }
+    if (materials.includes('linen')) {
+      materialScore += 12;
+      materialReasons.push('Linen: +12');
+    }
+    if (materials.includes('alpaca')) {
+      materialScore += 18;
+      materialReasons.push('Alpaca: +18');
+    }
+    if (materials.includes('cotton')) {
+      materialScore += 8;
+      materialReasons.push('Cotton: +8');
+    }
+
+    // High wool content bonus
+    const woolPercentageMatch = materials.match(/(\d+)\s*%?\s*(virgin\s+)?wool/i);
+    if (woolPercentageMatch && parseInt(woolPercentageMatch[1]) >= 90) {
+      materialScore += 12;
+      materialReasons.push(`High wool content (${woolPercentageMatch[1]}%): +12`);
+    }
+
+    // Virgin fibers premium
+    if (materials.includes('virgin wool') || materials.includes('pure new wool')) {
+      materialScore += 8;
+      materialReasons.push('Virgin/Pure new fiber: +8');
+    }
+
+    // Origin bonuses
+    if (materials.includes('italian wool') || materials.includes('italian cashmere')) {
+      materialScore += 10;
+      materialReasons.push('Italian origin: +10');
+    }
+
+    // Sustainable synthetics
+    if (materials.includes('tencel') || materials.includes('lyocell')) {
+      materialScore += 5;
+      materialReasons.push('Tencel/Lyocell (sustainable): +5');
+    }
+
+    // Synthetic penalties
+    if (materials.includes('polyester')) {
+      const polyesterMatch = materials.match(/(\d+)%\s*polyester/);
+      if (polyesterMatch) {
+        const percentage = parseInt(polyesterMatch[1]);
+        const penalty = Math.round(percentage / 10);
+        materialScore -= penalty;
+        materialReasons.push(`${percentage}% polyester: -${penalty}`);
+      } else {
+        materialScore -= 10;
+        materialReasons.push('Polyester: -10');
+      }
+    }
+    if (materials.includes('acrylic')) {
+      materialScore -= 15;
+      materialReasons.push('Acrylic: -15');
+    }
+
+    // Certifications
+    if (materials.includes('gots') || materials.includes('organic')) {
+      materialScore += 15;
+      materialReasons.push('GOTS/Organic certified: +15');
+    }
+  } else {
+    materialReasons.push('No material data available');
+  }
+
+  materialScore = Math.max(0, Math.min(100, materialScore));
+
+  // Construction Score (0-100)
+  let constructionScore = 50;
+  const constructionReasons = ['Base score: 50'];
+
+  if (data.construction_details && data.construction_details.length > 0) {
+    const details = data.construction_details.join(' ').toLowerCase();
+
+    if (details.includes('double-breast')) {
+      constructionScore += 10;
+      constructionReasons.push('Double-breasted: +10');
+    }
+    if (details.includes('lined') || details.includes('fully lined')) {
+      constructionScore += 15;
+      constructionReasons.push('Lined construction: +15');
+    }
+    if (details.includes('welt pocket')) {
+      constructionScore += 10;
+      constructionReasons.push('Welt pockets: +10');
+    }
+    if (details.includes('reinforced')) {
+      constructionScore += 10;
+      constructionReasons.push('Reinforced: +10');
+    }
+    if (details.includes('hand-stitch')) {
+      constructionScore += 15;
+      constructionReasons.push('Hand-stitched: +15');
+    }
+
+    const detailBonus = Math.min(20, data.construction_details.length * 5);
+    if (detailBonus > 0) {
+      constructionScore += detailBonus;
+      constructionReasons.push(`${data.construction_details.length} construction details: +${detailBonus}`);
+    }
+  } else {
+    constructionReasons.push('No construction data available');
+  }
+
+  // Country of Origin bonuses
+  if (data.country_of_origin) {
+    const origin = data.country_of_origin.toLowerCase();
+    if (origin.includes('italy') || origin.includes('japan')) {
+      constructionScore += 15;
+      constructionReasons.push(`Made in ${data.country_of_origin}: +15`);
+    } else if (origin.includes('portugal') || origin.includes('spain')) {
+      constructionScore += 12;
+      constructionReasons.push(`Made in ${data.country_of_origin}: +12`);
+    }
+  }
+
+  constructionScore = Math.max(0, Math.min(100, constructionScore));
+
+  // Review Score (0-100)
+  let reviewScore = 60;
+  const reviewReasons = [];
+
+  const hasRating = data.average_review_score && data.average_review_score > 0;
+  const hasReviewCount = data.total_reviews && data.total_reviews > 0;
+  const hasSentiment = data.review_sentiment_analysis && (
+    data.review_sentiment_analysis.material_feedback?.sentiment_score ||
+    data.review_sentiment_analysis.construction_feedback?.sentiment_score ||
+    data.review_sentiment_analysis.durability_feedback?.sentiment_score
+  );
+
+  if (hasRating && hasReviewCount && hasSentiment) {
+    reviewReasons.push('TIER 1: Full sentiment analysis');
+    const baseScore = (data.average_review_score / 5) * 100;
+    reviewScore = baseScore;
+    reviewReasons.push(`Base: ${data.average_review_score}/5 (${data.total_reviews} reviews) = ${Math.round(baseScore)}`);
+
+    const sentiment = data.review_sentiment_analysis;
+    if (sentiment.material_feedback?.sentiment_score) {
+      const impact = (sentiment.material_feedback.sentiment_score - 50) * 0.35;
+      reviewScore += impact;
+      reviewReasons.push(`Material sentiment: ${impact > 0 ? '+' : ''}${Math.round(impact)}`);
+    }
+    if (sentiment.construction_feedback?.sentiment_score) {
+      const impact = (sentiment.construction_feedback.sentiment_score - 50) * 0.30;
+      reviewScore += impact;
+      reviewReasons.push(`Construction sentiment: ${impact > 0 ? '+' : ''}${Math.round(impact)}`);
+    }
+    if (sentiment.durability_feedback?.sentiment_score) {
+      const impact = (sentiment.durability_feedback.sentiment_score - 50) * 0.35;
+      reviewScore += impact;
+      reviewReasons.push(`Durability sentiment: ${impact > 0 ? '+' : ''}${Math.round(impact)}`);
+    }
+  } else if (hasRating && hasReviewCount) {
+    reviewReasons.push('TIER 2: Simple review score');
+    const baseScore = (data.average_review_score / 5) * 100;
+    reviewScore = baseScore;
+    reviewReasons.push(`Base: ${data.average_review_score}/5 (${data.total_reviews} reviews) = ${Math.round(baseScore)}`);
+  } else {
+    reviewReasons.push('TIER 3: No usable review data');
+    reviewScore = 60;
+    reviewReasons.push('Default neutral score: 60');
+  }
+
+  reviewScore = Math.max(0, Math.min(100, reviewScore));
+
+  return {
+    material_durability_score: Math.round(materialScore),
+    material_reasoning: materialReasons,
+    construction_score: Math.round(constructionScore),
+    construction_reasoning: constructionReasons,
+    review_score: Math.round(reviewScore),
+    review_reasoning: reviewReasons,
+  };
+}
+
+function calculateFinalScore(scores, brandScore) {
+  const safeBrandScore = brandScore || 70;
+  return Math.round(
+    scores.material_durability_score * 0.4 +
+    scores.construction_score * 0.3 +
+    scores.review_score * 0.2 +
+    safeBrandScore * 0.1
+  );
+}
